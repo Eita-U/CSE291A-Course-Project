@@ -1,16 +1,26 @@
 import asyncio
 import pandas as pd
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from tqdm.auto import tqdm
 
 
 async def replay_task(scheduler, task: pd.DataFrame, progress, counts, cache_prompt: bool = True, pre_gap_scale: float = 1.0) -> dict:
-    results = []
-    task = task.sort_values("step")
-
     start_utc = datetime.now(timezone.utc).isoformat()
     started = time.perf_counter()
+    task_id = str(task.iloc[0]["session_id"])
+    scope = getattr(scheduler, "task_scope", None)
+    async with (scope(task_id) if scope else nullcontext()) as admission:
+        return await _replay_admitted_task(scheduler, task, progress, counts,
+                                          cache_prompt, pre_gap_scale,
+                                          start_utc, started, admission)
+
+
+async def _replay_admitted_task(scheduler, task, progress, counts, cache_prompt,
+                                pre_gap_scale, start_utc, started, admission):
+    results = []
+    task = task.sort_values("step")
 
     for row in task.to_dict("records"):
         gap = float(row["pre_gap"]) * pre_gap_scale
@@ -61,6 +71,8 @@ async def replay_task(scheduler, task: pd.DataFrame, progress, counts, cache_pro
             "task_start_time": start_utc,
             "task_finish_time": finish_utc,
             "task_duration_ms": duration_ms,
+            "admission_wait_ms": admission.admission_wait_ms if admission else 0.0,
+            "task_admitted_time": admission.admitted_time if admission else start_utc,
         },
         "requests": results,
     }

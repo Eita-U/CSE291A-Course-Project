@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import nullcontext
 from typing import Any, Protocol, Sequence
 
 from .definitions import (
@@ -46,6 +47,15 @@ class AgentTaskRunner:
     async def run_task(self, spec: AgentTaskSpec) -> TaskRecord:
         started = time.perf_counter()
         start_utc = utc_now()
+        # Optional task lifecycle is separate from the inference wire schema.
+        scope = getattr(self.scheduler, "task_scope", None)
+        metadata = {}
+        if spec.steps and getattr(self.scheduler, "prioritize_final_steps", False):
+            metadata["final_step_id"] = spec.steps[-1].step_id
+        async with (scope(spec.task_id, **metadata) if scope else nullcontext()) as admission:
+            return await self._run_admitted_task(spec, started, start_utc, admission)
+
+    async def _run_admitted_task(self, spec, started, start_utc, admission):
         prior_text = ""
         recorded = []
         for step in spec.steps:
@@ -96,6 +106,8 @@ class AgentTaskRunner:
             task_start_time=start_utc,
             task_finish_time=utc_now(),
             task_duration_ms=(time.perf_counter() - started) * 1000,
+            admission_wait_ms=admission.admission_wait_ms if admission else 0.0,
+            task_admitted_time=admission.admitted_time if admission else start_utc,
         )
 
     async def run_tasks(self, specs: Sequence[AgentTaskSpec]) -> list[TaskRecord]:

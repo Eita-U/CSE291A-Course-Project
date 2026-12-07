@@ -1,5 +1,73 @@
 # CSE291A Course Project
 
+## Phase 2 — Ready-step priority and controlled release
+
+The scheduler gives priority to ready steps that can finish a task. An aging
+guard gives the oldest ready request its turn after a configured wait. A
+separate active-task limit can delay the release of new tasks.
+
+The final experiment ran 69 trials on an AWS NVIDIA L4 with Qwen3-1.7B Q8_0,
+two llama.cpp slots, and 4096 total context tokens. With a 1.0-second aging
+threshold, mean task completion time was 14.72% lower under sustained arrivals
+and 16.60% lower under burst arrivals than tuned FIFO on held-out workloads.
+Throughput was about 2% lower in both scenarios. The original 1.713-second
+threshold also passed the held-out fairness checks. With long tool waits,
+limiting active tasks to two left inference workers idle and reduced throughput.
+
+Run the analyses on the archived server measurements from the repository root.
+
+```bash
+python3 -m pip install -r requirements-backend.txt
+RUN_DIR=$(mktemp -d)
+tar -xzf artifacts/ready-step/fairness-69-runs.tar.gz -C "$RUN_DIR"
+python3 -m experiments.analyze_tool_fairness "$RUN_DIR/measurements"
+```
+
+See the [paired results](artifacts/ready-step/fairness-summary.csv), the
+[integrity checks](artifacts/ready-step/fairness-integrity.json), and the
+[experiment and GPU reproduction instructions](docs/ready_tool_fairness.md).
+
+### Local mock checks and earlier experiments
+
+See the [Round 2 plan](docs/ready_round2_plan.md) for calibration, fairness-rule
+comparisons, development selection and held-out evaluation. Run the first two
+stages with `python3 -m experiments.ready_round2 --help`. Run development
+selection with `python3 -m experiments.ready_round2_tune --help`.
+The [pilot and workload validation notes](docs/ready_round2_pilot.md) document
+the real Qwen checks and their reproducible workloads.
+The [Phase 1 configuration evaluation](docs/ready_phase1_aligned.md) covers
+two-slot comparisons, final-step priority, and trace-calibrated tool gaps.
+
+Yuchen's policy is on `yuchen/ready-step-scheduler`, based on `phase1-main`
+commit `0b00bc3`. See [policy, API, measurement and limitations](docs/ready_step_policy.md).
+Run the mock scheduler checks locally.
+
+```bash
+python3 -m unittest tests.test_ready -v
+python3 -m examples.run_ready_benchmark
+```
+
+The mock comparison writes `results/phase2-ready-mock.json`, comparing FIFO,
+cap-only, priority-only, and their combination with matched work. Results are
+synthetic timings, not GPU memory or real-model performance measurements.
+
+Batch development selection and held-out real-Qwen evaluation are available in
+`experiments/ready_campaign.py`. The plan fixes development candidates, separates
+task IDs/seeds, freezes selected parameters, and runs shuffled three-repeat test
+conditions. See the [experiment protocol](docs/ready_step_policy.md#development-selection-and-formal-controlled-synthetic-evaluation).
+
+```bash
+python -m experiments.ready_campaign --backend mock --quick --out results/pipeline-check
+python -m experiments.ready_campaign --summarize-only --out RUN_DIRECTORY
+python -m experiments.analyze_ready --out RUN_DIRECTORY
+python -m experiments.plot_ready --out RUN_DIRECTORY  # requires matplotlib
+```
+
+Use a new output directory for a campaign. The real-Qwen runner restarts only
+its own isolated server per condition; it needs existing binary/model paths.
+
+## Phase 1 baseline
+
 Phase 1 FIFO baseline for memory-aware agent serving. This repository contains
 the FIFO scheduler, the synthetic microbenchmark harness, the Qwen HTTP
 backend, and the post-run memory analysis scripts. llama.cpp still runs on the
@@ -19,10 +87,11 @@ CUDA, llama.cpp, Python packages and the model), follow
 
 ## Run locally
 
-Python **3.11+**; runtime and tests use only the standard library. From the
-repository root:
+Python **3.11+**. The core scheduler uses the standard library; the complete
+test suite also needs the HTTP adapter dependency. From the repository root:
 
 ```bash
+python3 -m pip install -r requirements-backend.txt
 python3 -m unittest discover -v
 python3 -m examples.basic_usage
 ```

@@ -1,0 +1,26 @@
+{
+  "totals": {
+    "runs": 69,
+    "tasks": 1242,
+    "completed": 1242,
+    "quality": 1236,
+    "requests": 2346,
+    "successful_requests": 2346,
+    "timeouts": 0,
+    "tools": 1104
+  },
+  "winner": {
+    "name": "age-1.0",
+    "policy": "final",
+    "concurrency": 2,
+    "max_active_tasks": null,
+    "max_continuation_burst": null,
+    "max_ready_wait_s": 1.0
+  },
+  "peak_gpu_mib": [
+    2478.0,
+    2480.0
+  ],
+  "heldout_after_freeze": true,
+  "verified_rows": 18
+}
