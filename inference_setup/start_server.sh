@@ -27,6 +27,12 @@ echo "Model: $MODEL"
 echo "Context size: ${CTX_SIZE:-4096}"
 echo "Parallel slots: ${PARALLEL:-2}"
 echo "GPU layers: ${GPU_LAYERS:-99}"
+echo "KV cache: ${KV_UNIFIED:-0}"
+
+kv_args=()
+if [ "${KV_UNIFIED:-0}" = "1" ]; then
+    kv_args+=(--kv-unified)
+fi
 
 "$BINARY" \
     -m "$MODEL" \
@@ -38,5 +44,6 @@ echo "GPU layers: ${GPU_LAYERS:-99}"
     --metrics \
     --slots \
     --jinja \
+    ${kv_args+"${kv_args[@]}"} \
     2>&1 | tee -a "$PROJECT_ROOT/logs/llama-server.log"
 
