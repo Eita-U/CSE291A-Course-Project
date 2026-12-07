@@ -2,6 +2,30 @@
 
 These experiments used Qwen3-1.7B Q8_0 on an NVIDIA L4 with two model slots, a total context of 4,096 tokens, and inference concurrency `C=2`, as in Phase 1. We tuned the ready-queue aging threshold on development workloads, then compared the selected policy with FIFO and the earlier 1.713-second policy on held-out workloads. A separate experiment measured how the active-task limit `K` affects scheduling when tasks wait for tools.
 
+## Integration and benchmark setup
+
+Use the same backend for both schedulers. The configuration below reproduces the ordering comparison.
+
+```python
+from scheduler import FIFOScheduler, ReadyStepScheduler
+
+def make_scheduler(backend, use_final_step_priority):
+    if use_final_step_priority:
+        return ReadyStepScheduler(
+            backend,
+            concurrency=2,
+            prioritize_final_steps=True,
+            prioritize_continuations=False,
+            max_ready_wait_s=1.0,
+            max_active_tasks=None,
+        )
+    return FIFOScheduler(backend, concurrency=2)
+```
+
+Use the scheduler as an async context manager. For each workflow on `ReadyStepScheduler`, wrap the whole task in `async with scheduler.task_scope(task_id, final_step_id=final_step_id)`. Pass the final step's actual `step_id` when the workflow knows it up front. Submit each step with `await scheduler.submit(request)` after its dependencies and tool calls finish. Each request includes `request_id`, `task_id`, `step_id`, one of `prompt` or `messages`, and `generation_settings`. Each task can have one outstanding request at a time. `AgentTaskRunner` already supplies the final-step ID for fixed workflows. Trace replay supplies the task scope with an unknown final step, which preserves FIFO when that task is at the head. Use scripted workflows to reproduce final-step priority. [Request schema](../scheduler/schemas.py) · [Task runner](../workload/runner.py) · [Trace replay](../measurement/replay_trace.py)
+
+The live-tool benchmark sends requests to llama.cpp's `/v1/chat/completions` endpoint through its benchmark adapter. The workflow runner parses and executes `read_fixture(color)` locally and sends the result in the next request. In a combined-policy experiment, compare runs with final-step priority enabled and disabled, with the other policies, backend, inputs, seeds, and arrival schedule matched. Check dispatch events for `final_priority_opportunity`, `final_priority_overtake`, and `reason=aged_fifo` alongside task completion time, throughput, and quality. A reorder requires a known non-final step at the FIFO head and a ready final step behind it when a worker becomes available. The sustained and burst workloads exercise this situation. Low load serves as a control. [Live-tool runner and adapter setup](../experiments/ready_tool_trials.py)
+
 ## Workloads and comparison
 
 Each seed generated 18 tasks. Six asked for a direct answer, eight queried one value, and four queried two values in sequence. The model emitted structured function calls. The runner read a local JSON file on a separate thread, passed the result back to the model, and submitted the next step after the lookup returned. The predefined workflows supplied the final-step marker. The direct-answer prompt asked the model to copy four digits, avoiding ambiguity around the word “code.” The model could end generation naturally. Each split used its own seeds for task content, lookup keys, and arrival times. Policies shared all inputs within each seed.
@@ -22,7 +46,14 @@ The slow-tool runs shared inputs and arrival times across the delay settings. Th
 
 Extract the archive from the repository root and run the analysis script to reproduce the tables. The archive includes the raw events, step requests and responses, GPU samples, workloads, and frozen selection. A separate snapshot records the source at launch. [69 raw AWS runs](../artifacts/ready-step/fairness-69-runs.tar.gz) · [Source at launch](../artifacts/ready-step/fairness-source-at-launch.tar.gz)
 
-To rerun on a GPU, install the dependencies in `requirements-backend.txt`. Set `SERVER_BIN` and `MODEL` to the paths for llama-server and Qwen3-1.7B Q8_0, and set `OUT` to a new directory.
+```sh
+python -m pip install -r requirements-backend.txt
+RUN_DIR=$(mktemp -d)
+tar -xzf artifacts/ready-step/fairness-69-runs.tar.gz -C "$RUN_DIR"
+python -m experiments.analyze_tool_fairness "$RUN_DIR/measurements"
+```
+
+To rerun on a GPU, set `SERVER_BIN` and `MODEL` to the paths for llama-server and Qwen3-1.7B Q8_0, and set `OUT` to a new directory. The runner starts the model server and runs the development, held-out, and slow-tool comparisons. Pass `--port` to use a different loopback port.
 
 ```sh
 python -m experiments.ready_tool_fairness --out "$OUT" \
@@ -30,6 +61,16 @@ python -m experiments.ready_tool_fairness --out "$OUT" \
   --server-bin "$SERVER_BIN" --model "$MODEL"
 python -m experiments.analyze_tool_fairness "$OUT"
 ```
+
+## Scheduler regression tests
+
+Run the offline scheduler and campaign suites from the repository root.
+
+```sh
+python -m unittest -v tests.test_ready tests.test_ready_campaign
+```
+
+The scheduler tests cover final-step reordering, FIFO protection for an unknown or already-final head, aging and burst guards, the final-step head-skip limit, FIFO admission, concurrency bounds, tool dependencies, and slot release on errors or cancellation. The campaign tests cover deterministic separate splits, matched arrival and tool-delay conditions, selection on development data, and keeping failures in reported metrics. These tests use mock backends. The trace-replay case runs when `pandas` and `tqdm` are installed. [Scheduler tests](../tests/test_ready.py) · [Campaign tests](../tests/test_ready_campaign.py)
 
 ## Development selection
 
