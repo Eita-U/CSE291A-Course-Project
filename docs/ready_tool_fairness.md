@@ -26,6 +26,20 @@ Use the scheduler as an async context manager. For each workflow on `ReadyStepSc
 
 The live-tool benchmark sends requests to llama.cpp's `/v1/chat/completions` endpoint through its benchmark adapter. The workflow runner parses and executes `read_fixture(color)` locally and sends the result in the next request. In a combined-policy experiment, compare runs with final-step priority enabled and disabled, with the other policies, backend, inputs, seeds, and arrival schedule matched. Check dispatch events for `final_priority_opportunity`, `final_priority_overtake`, and `reason=aged_fifo` alongside task completion time, throughput, and quality. A reorder requires a known non-final step at the FIFO head and a ready final step behind it when a worker becomes available. The sustained and burst workloads exercise this situation. Low load serves as a control. [Live-tool runner and adapter setup](../experiments/ready_tool_trials.py)
 
+### Settings for the team comparison
+
+| Setting | Measured standalone experiment | Suggested combined pilot |
+| --- | --- | --- |
+| Work per seed | 18 tasks, 34 model requests, and 16 tool lookups. Six direct answers, eight one-tool workflows, and four two-tool workflows. | Start with the same scripted mix and known final-step IDs. Check for a client-side ready backlog before scaling the workload. |
+| Arrivals | Sustained at 90–140 ms apart, bursts of six every 600 ms, and low load at 950–1,100 ms apart. Three seeds per scenario. | Pilot the burst workload first. Match inputs and the offered arrival schedule across policies for each seed. |
+| Concurrency and context | Client `C=2`, two server slots, and 4,096 total context tokens. | For the adaptive server's shared-KV setup, start at client `C=4`, server ceiling `PARALLEL=4`, `CTX_SIZE=8192`, and `KV_UNIFIED=1` in all arms. Log the server's live parallelism and deferred requests. |
+| Prompt-cache reuse | `cache_prompt=False` in the tool requests. | Keep prompt reuse off for the ordering-only comparison. If the team evaluates a cache policy, use repeated-prefix workloads and the same request-level cache setting in each paired arm. |
+| Ready-step policy | Final-step priority, 1.0-second aging, and unlimited active tasks. | Start with the same client policy settings. Keep the active-task cap unlimited in the primary comparison, especially when tool waits are long. |
+
+To measure the combined system, compare fixed-concurrency FIFO with all policies enabled on the same workload and resource budget. Add one comparison with the same combined configuration and only final-step priority disabled if the report needs to isolate its contribution. Use task completion time and throughput for the top-level comparison. Check answer quality, failures, actual ready-step bypasses, and server parallelism to explain the results. The standalone gains were measured at `C=2`. Treat the combined configuration as a new measurement.
+
+The current team adaptive benchmark drives its server with a FIFO client. For a combined run, route a scripted workflow runner through `ReadyStepScheduler` and point the runner's backend at the already-running adaptive server. Supply known `final_step_id` values and keep the same workflow in the control arms. The standalone command below launches a separate server with its own settings.
+
 ## Workloads and comparison
 
 Each seed generated 18 tasks. Six asked for a direct answer, eight queried one value, and four queried two values in sequence. The model emitted structured function calls. The runner read a local JSON file on a separate thread, passed the result back to the model, and submitted the next step after the lookup returned. The predefined workflows supplied the final-step marker. The direct-answer prompt asked the model to copy four digits, avoiding ambiguity around the word “code.” The model could end generation naturally. Each split used its own seeds for task content, lookup keys, and arrival times. Policies shared all inputs within each seed.
