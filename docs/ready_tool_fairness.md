@@ -1,28 +1,28 @@
-# 最后一步优先的公平性与慢工具实验
+# Fairness and slow-tool experiments for final-step priority
 
-本轮与 Phase 1 使用相同的 Qwen3-1.7B Q8_0、L4、两个模型 slots、4096 总 context 和推理并发 C=2。实验先在开发数据上调节队首允许等待的时间，再将选中的策略与原始 FIFO 以及此前的 1.713 秒策略在独立样例上比较。最后单独测量活跃任务数上限 K 对工具等待期间的调度影响。
+These experiments used Qwen3-1.7B Q8_0 on an NVIDIA L4 with two model slots, a total context of 4,096 tokens, and inference concurrency `C=2`, as in Phase 1. We tuned the ready-queue aging threshold on development workloads, then compared the selected policy with FIFO and the earlier 1.713-second policy on held-out workloads. A separate experiment measured how the active-task limit `K` affects scheduling when tasks wait for tools.
 
-## 样例与比较方法
+## Workloads and comparison
 
-每个种子生成 18 个任务，其中 6 个直接回答、8 个查询一次、4 个连续查询两次。模型生成结构化函数调用，runner 在线程中读取本地 JSON，再将返回值交给模型。runner 只在查询完成后提交下一步，收尾标记来自预定义工作流。直接回答提示改为抄写四位数字，以减少原提示中英文 “code” 的歧义。模型仍可自然结束生成。三个数据划分的任务内容、查询键与到达时间由各自的种子决定。一个种子内的各个策略共享全部输入。
+Each seed generated 18 tasks. Six asked for a direct answer, eight queried one value, and four queried two values in sequence. The model emitted structured function calls. The runner read a local JSON file on a separate thread, passed the result back to the model, and submitted the next step after the lookup returned. The predefined workflows supplied the final-step marker. The direct-answer prompt asked the model to copy four digits, avoiding ambiguity around the word “code.” The model could end generation naturally. Each split used its own seeds for task content, lookup keys, and arrival times. Policies shared all inputs within each seed.
 
-| 数据划分 | 种子 | 场景与策略 |
+| Split | Seeds | Scenarios and policies |
 | --- | --- | --- |
-| 开发 | 612011–612013 | 持续与突发到达。比较 FIFO、原阈值 1.713 秒、提前到 1.0 秒或 0.5 秒 |
-| 独立验证 | 612021–612023 | 持续、突发、低负载。比较 FIFO、原策略和冻结后的候选 |
-| 慢工具 | 612031–612033 | 突发。每次真实文件读取后分别增加 0、0.71605 或 4.0566 秒返回延迟，固定排序规则，比较 K 无上限与 K=2 |
+| Development | 612011–612013 | Sustained and burst arrivals. Compare FIFO and aging thresholds of 1.713, 1.0, and 0.5 seconds. |
+| Held-out validation | 612021–612023 | Sustained, burst, and low-load arrivals. Compare FIFO, the earlier policy, and the frozen candidate. |
+| Slow tools | 612031–612033 | Burst arrivals. Add 0, 0.71605, or 4.0566 seconds after each file read. Compare unlimited active tasks with `K=2` at the same ordering policy. |
 
-开发和验证的持续到达间隔为 0.09–0.14 秒，突发每 0.60 秒一波、每波六个，低负载到达间隔为 0.95–1.10 秒。同一工作负载上的策略顺序轮换，各实验串行、每次单独启动服务器和预热。运行前写入所有 manifest 的散列、数据划分与选择规则。仅当两种较短 aging 均未通过开发标准，才追加“同一队首最多被跳过两次”的配对开发对照。该规则可由 `max_head_skips` 启用。
+Sustained arrivals were 0.09–0.14 seconds apart. Bursts arrived in waves of six tasks every 0.60 seconds. Low-load arrivals were 0.95–1.10 seconds apart. Policy order rotated within each workload. Runs were serial, with a separate server launch and warmup for each run. We recorded manifest hashes, split assignments, and selection rules before execution. The plan included a paired development comparison that limited each queue head to two bypasses if both shorter aging thresholds failed the development criteria. The `max_head_skips` option enables that rule.
 
-**选择标准。** 先按种子计算候选与 FIFO 的指标比值，每个场景报告三个比值的中位数。竞争场景平均完成时间至少改善 2%，低负载平均增幅至多 5%。整体 p95、双工具任务配对 slowdown p95、单步任务配对 slowdown p95 的上限分别是 1.10×、1.25× 和 1.50×，吞吐保留至少 95%。另检查任务与请求全部完成、工具执行数、配对输入、逐任务数字答案无退化、每场景总实际输出 token 至少为 FIFO 的 99%。同时列出格式完全匹配的答案数、逐请求输出长度差异。对通过全部开发标准的候选，选择其较差竞争场景平均延迟比最小者。全部失败时仍冻结违反标准项最少的诊断候选，并保留失败记录。
+For each seed, we calculated the candidate-to-FIFO metric ratios and reported the median of three ratios per scenario. Mean completion time had to improve by at least 2% under contention and could increase by up to 5% under low load. The limits for overall p95, paired two-tool task slowdown p95, and paired single-step task slowdown p95 were 1.10×, 1.25×, and 1.50×, respectively. Throughput had to remain at least 95% of FIFO. We checked task and request completion, tool execution counts, paired inputs, per-task numeric answer regressions, and whether total generated tokens reached at least 99% of FIFO in each scenario. We also reported exact-format answer counts and differences in individual output lengths. Among eligible candidates, we chose the one with the smallest worst-case mean latency ratio across the two contended scenarios. The fallback was to freeze the candidate with the fewest violations for diagnostic testing and retain the failure records.
 
-**启动限制。** 慢工具各组共享输入和到达时间，唯一变化是每次真实读取后的受控返回延迟。0.71605 秒和 4.0566 秒取自此前 trace 中带工具结果的请求间隔分位数，用于构造受控延迟。等待工具的任务占一个活跃任务名额，未占推理 worker。将“已经满 K、有任务等待启动时的空闲 worker 数”随时间积分，可量化这一约束让多少推理容量闲置，单位为 worker·秒。每种延迟的参照均为同一排序策略的 K 无上限配置。
+The slow-tool runs shared inputs and arrival times across the delay settings. The injected delays of 0.71605 and 4.0566 seconds came from percentiles of inter-request gaps following tool results in the trace. A task waiting for a tool holds an active-task slot and releases its inference worker. We integrated the number of idle workers over periods with a full `K` and tasks waiting to start. The result measures idle capacity in worker-seconds. At each delay, the reference used the same ordering policy with unlimited active tasks.
 
-## 复现
+## Reproduction
 
-从仓库根目录解压实验归档并运行分析脚本即可复算统计表。归档包含原始事件、每步请求与回复、GPU 采样、工作负载和冻结记录。另存了启动时的源码快照。[69 次 AWS 原始运行](../artifacts/ready-step/fairness-69-runs.tar.gz) · [启动时源码](../artifacts/ready-step/fairness-source-at-launch.tar.gz)
+Extract the archive from the repository root and run the analysis script to reproduce the tables. The archive includes the raw events, step requests and responses, GPU samples, workloads, and frozen selection. A separate snapshot records the source at launch. [69 raw AWS runs](../artifacts/ready-step/fairness-69-runs.tar.gz) · [Source at launch](../artifacts/ready-step/fairness-source-at-launch.tar.gz)
 
-在 GPU 上重新运行时，先安装 `requirements-backend.txt` 中的依赖。`SERVER_BIN` 和 `MODEL` 指向实验用的 llama-server 和 Qwen3-1.7B Q8_0，`OUT` 指向尚未创建的目录。
+To rerun on a GPU, install the dependencies in `requirements-backend.txt`. Set `SERVER_BIN` and `MODEL` to the paths for llama-server and Qwen3-1.7B Q8_0, and set `OUT` to a new directory.
 
 ```sh
 python -m experiments.ready_tool_fairness --out "$OUT" \
@@ -31,40 +31,40 @@ python -m experiments.ready_tool_fairness --out "$OUT" \
 python -m experiments.analyze_tool_fairness "$OUT"
 ```
 
-## 开发集选择
+## Development selection
 
-24 次开发运行比较了四个配置。三个最后一步优先候选均通过预设标准。下表中的延迟变动均相对同种子的 FIFO，每个单元格是三个配对结果的中位数。
+We compared four configurations in 24 development runs. All three final-step candidates passed the preset criteria. Each cell shows the median of three paired results against FIFO with the same seed.
 
-| 队首 aging | 持续平均完成时间 | 突发平均完成时间 | 突发整体 p95 | 突发双工具任务 slowdown p95 | 因 aging 保留队首的次数（持续 / 突发） |
+| Aging threshold | Sustained mean completion time | Burst mean completion time | Burst overall p95 | Burst two-tool task slowdown p95 | Aging selections in sustained / burst |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 原阈值 1.713 秒 | −14.0% | −16.6% | +4.0% | 1.104× | 0 / 0 |
-| 1.0 秒 | −14.6% | −17.9% | +3.9% | 1.103× | 0 / 4 |
-| 0.5 秒 | −13.4% | −13.6% | +2.8% | 1.059× | 6 / 17 |
+| Original 1.713 s | −14.0% | −16.6% | +4.0% | 1.104× | 0 / 0 |
+| 1.0 s | −14.6% | −17.9% | +3.9% | 1.103× | 0 / 4 |
+| 0.5 s | −13.4% | −13.6% | +2.8% | 1.059× | 6 / 17 |
 
-按两个竞争场景中较差的平均延迟比排序，1.0 秒为 0.854、原策略为 0.860、0.5 秒为 0.866。按照预设选择规则冻结 1.0 秒。0.5 秒更频繁地让等待的队首先运行，突发负载下双工具任务的尾部更接近 FIFO，同时平均延迟收益较小。两种较短 aging 均通过开发标准，本轮没有触发跳过次数上限的 AWS 消融实验。
+The worst-case mean latency ratios across the two contended scenarios were 0.854 for 1.0 second, 0.860 for the original policy, and 0.866 for 0.5 seconds. The preset selection rule froze 1.0 second. The 0.5-second policy dispatched waiting queue heads more often and brought burst two-tool task tail latency closer to FIFO, with smaller improvements in mean latency. Both shorter thresholds passed, so the head-skip-limit comparison was unnecessary in this AWS campaign.
 
-## 独立验证
+## Held-out validation
 
-27 次运行中，每种策略均处理了相同的 162 个任务。全部 486 个任务的最终答案均严格匹配，工具结果也均在下一步入队前返回。两种优先策略与 FIFO 的配对请求在归一化调用 ID 后输入相同，每个请求的实际输出 token 数也相同。每个竞争场景的三个种子中，1.0 秒策略的平均任务完成时间均比 FIFO 短。
+Each policy processed the same 162 tasks across 27 runs. All 486 final answers matched exactly, and every tool result arrived before the next step entered the queue. After normalizing tool call IDs, requests paired between either priority policy and FIFO had identical inputs and actual output token counts. The 1.0-second policy improved mean completion time for all three seeds in both contended scenarios.
 
-| 1.0 秒策略相对 FIFO | 平均完成时间 | p50 | p95 | 吞吐 | 双工具任务 slowdown p95 | 改序 / aging 保留队首 |
+| 1.0-second policy vs. FIFO | Mean completion time | p50 | p95 | Throughput | Two-tool task slowdown p95 | Reorders / aging selections |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 低负载 | +0.04% | +0.35% | +0.09% | <0.01% | 1.003× | 0 / 0 |
-| 持续到达 | −14.72% | −23.12% | −1.53% | −2.06% | 1.032× | 32 / 0 |
-| 突发到达 | −16.60% | −28.19% | +0.84% | −2.07% | 1.084× | 39 / 2 |
+| Low load | +0.04% | +0.35% | +0.09% | <0.01% | 1.003× | 0 / 0 |
+| Sustained arrivals | −14.72% | −23.12% | −1.53% | −2.06% | 1.032× | 32 / 0 |
+| Burst arrivals | −16.60% | −28.19% | +0.84% | −2.07% | 1.084× | 39 / 2 |
 
-1.0 秒和原来的 1.713 秒均通过三个场景的全部预设标准。直接在同种子内比较两个阈值，1.0 秒在持续、突发场景的平均完成时间分别变化 +0.22%、+0.25%。持续到达中两边都没有触发 aging，突发中 1.0 秒只触发两次，原阈值没有触发。由此可将这轮相对 FIFO 的大部分收益归于就绪收尾步骤的优先排序。新样例足以复现排序收益，单凭本轮难以确定哪个阈值更好。每种负载只有三个种子，每批有四个双工具任务，按组估计的尾部指标仍对个别任务敏感。本轮直接回答的提示也有所变化，前后两轮的尾部差异不能单独归因于更换阈值。
+Both the 1.0- and 1.713-second policies passed all preset criteria. In a direct comparison within each seed, the 1.0-second threshold increased mean completion time by 0.22% under sustained arrivals and 0.25% under bursts. Neither threshold triggered aging under sustained arrivals. Under bursts, aging triggered twice with 1.0 second and zero times with 1.713 seconds. Most of the gains over FIFO came from prioritizing ready final steps. The new workloads reproduced that gain and provided limited evidence for choosing between the two thresholds. With three seeds per scenario and four two-tool tasks per batch, individual tasks can affect estimates of the tail. The direct-answer prompt also changed between campaigns, so both workload and threshold differences can contribute to the change in tail latency.
 
-## 慢工具与 K
+## Slow tools and the active-task limit
 
-18 次运行使用另一组独立任务。下表在同种子、同延迟下，以 1.0 秒优先排序、K 无上限为参照，两边模型并发始终为 C=2。空闲量给出每个种子内累计值的中位数。
+These 18 runs used a separate set of tasks. Each comparison pairs identical seeds and delays against the 1.0-second policy with unlimited active tasks. Both policies used `C=2`. The idle capacity column shows the median of the per-seed totals.
 
-| 每次读取后的额外延迟 | K=2 平均任务时间 | K=2 整体 p95 | K=2 吞吐 | 有启动积压且满 K 时空闲的 worker·秒 |
+| Delay after each file read | K=2 mean completion time | K=2 overall p95 | K=2 throughput | Idle worker-seconds with a full cap and an admission backlog |
 | --- | ---: | ---: | ---: | ---: |
 | 0 | +16.46% | −14.50% | +1.12% | 0.02 |
-| 0.716 秒 | +225.91% | +157.62% | −57.87% | 10.05 |
-| 4.057 秒 | +413.59% | +278.26% | −72.31% | 56.82 |
+| 0.716 s | +225.91% | +157.62% | −57.87% | 10.05 |
+| 4.057 s | +413.59% | +278.26% | −72.31% | 56.82 |
 
-每种延迟的三个 K=2 实验均有 48/54 个任务在启动前遇到已满的 K。无额外延迟时，几乎所有 worker 容量都能用上，但任务启动仍受顺序限制。延迟拉长时，等待工具的任务占住两个活跃名额，后续任务即使已到达也无法提交第一步。慢工具组共有六个答案把两次读取的数字顺序写反，来自同一个任务在两种上限、三种延迟下的重复；工具参数、调用结果和执行数均一致。
+At each delay, 48 of 54 tasks across the three `K=2` runs encountered a full cap before admission. With zero extra delay, almost all inference capacity remained usable, though the cap still determined when tasks could start. At longer delays, tasks waiting for tools held both active slots, preventing subsequent arrivals from submitting their first steps. Six slow-tool answers reversed the two returned numbers. All six came from the same task repeated under two caps and three delay settings. Tool arguments, call results, and execution counts matched across these runs.
 
-总计 69 次运行、1242/1242 个任务完成、2346/2346 个模型请求成功、1104 次真实文件查询、零超时。1236/1242 个答案通过，采样峰值显存范围为 2478–2480 MiB。GPU 在结束后释放至 0 MiB。本组负载适合验证排序与启动限制，尚未观测到显存压力。三个阶段的原始数据和预设规则均保留。`summary.csv` 包含各场景的配对中位数及质量、机制指标，`integrity.json` 记录对原始结果复算后的完整性检查。
+Across 69 runs, 1,242 of 1,242 tasks finished, 2,346 of 2,346 model requests succeeded, and 1,104 actual file lookups ran with zero timeouts. Answers passed for 1,236 of 1,242 tasks. Sampled peak GPU memory was 2,478–2,480 MiB, and usage returned to 0 MiB after cleanup. These workloads measured the effects of ordering and admission under light memory pressure. Raw data and preset criteria are available for all three stages. The `summary.csv` file contains paired medians, quality, and mechanism metrics. The `integrity.json` file records the checks performed when recalculating results from the raw data.

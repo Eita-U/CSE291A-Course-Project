@@ -1,76 +1,76 @@
-# Phase 2 第二轮探针与 workload 验证
+# Phase 2 Round 2 probes and workload validation
 
-2026 年 11 月 26 日，Yuchen。本文记录机制验证和开发场景试跑。正式选参与独立测试遵循[第二轮计划](ready_round2_plan.md)。
+November 26, 2026. Yuchen recorded the mechanism checks and development workload pilots. The [Round 2 plan](ready_round2_plan.md) describes formal selection and held-out testing.
 
-## 设置
+## Setup
 
-AWS NVIDIA L4，Qwen3-1.7B Q8_0，llama.cpp 固定 4 个 slots、总 context 16384。每次试跑单独启动同一配置的服务，暖机两次。探针控制组按 FIFO 顺序出队，并使用与新策略相同的事件记录。并发校准直接使用原始 Phase 1 FIFO。所有探针关闭前缀缓存复用，原始响应的 `cache_n` 均为 0。工具间隔由 sleep 实现。
+The experiments used an AWS NVIDIA L4, Qwen3-1.7B Q8_0, four llama.cpp slots, and a total context of 16,384 tokens. Each pilot launched a separate server with the same configuration and warmed it up twice. The probe control dispatched requests in FIFO order and used the same event logging as the new policy. Concurrency calibration used the original Phase 1 FIFO. Prefix reuse was disabled for every probe, and the raw responses recorded `cache_n=0`. The runner simulated tool gaps with sleep.
 
-队列历史保留原 FIFO 队首、竞争机会、实际插队和保护触发原因。任务事件保留等待启动、占用名额和名额释放。脚本根据事件积分计算“有新任务等名额且 K 已满”时的空闲推理 slot-seconds。它统计的是多个 worker 的空闲时间之和。
+Queue events recorded the original FIFO head, opportunities for competition, actual bypasses, and the reason for each guard decision. Task events recorded waiting for admission, taking a slot, and releasing it. The analysis integrated idle inference capacity over periods with both an admission backlog and a full `K`. The resulting worker-slot-seconds sum idle time across workers.
 
-## 第一阶段：机制探针
+## Stage 1 — Mechanism probes
 
-真实 Qwen 共 8 次运行，136 个任务、335 个请求均操作性完成。输出达到固定预算，监控没有采样错误。算术检查 134/136 个任务通过，其中 2 个未通过来自长工具等待探针。四个相同任务的排序对照均为 20/20。
+Eight real-Qwen runs completed all 136 tasks and 335 requests at the operational level. Outputs reached their fixed budgets, and the telemetry reported zero sampling errors. Arithmetic checks passed for 134 of 136 tasks. The two failures occurred in the long-tool-wait probe. All four ordering probe runs used the same tasks and passed 20 of 20 checks each.
 
-| 条件 | 机会 | 实际插队 | 保护触发 | 等启动名额 |
+| Condition | Opportunities | Actual bypasses | Guard triggers | Tasks waiting for admission |
 | --- | ---: | ---: | ---: | ---: |
 | FIFO | 15 | 0 | 0 | 0 |
-| 纯后续步优先 | 27 | 27（8 个任务） | 0 | 0 |
-| 后续步优先 + burst B=1 | 30 | 15 | burst 15 | 0 |
-| 后续步优先 + 短 aging | 15 | 0 | aging 15 | 0 |
-| 长工具等待，FIFO + K=4 | 0 | 0 | 0 | 28/32 |
+| Continuation-first without guards | 27 | 27 across 8 tasks | 0 | 0 |
+| Continuation-first with burst limit B=1 | 30 | 15 | 15 burst | 0 |
+| Continuation-first with short aging | 15 | 0 | 15 aging | 0 |
+| Long tool waits, FIFO with K=4 | 0 | 0 | 0 | 28/32 |
 
-长工具等待探针最大启动等待 46.54 秒，有启动积压且 K 满时的累计空闲量为 154.40 worker-slot-seconds。首轮校准在同一个 8 任务 burst 下测到 FIFO C=1/2/4 的吞吐量约为 1.10/1.49/2.55 tasks/s。C=4 的 API 服务时间 p50/p95 为 0.830/1.023 秒。2.55 tasks/s 是微批次的容量参考，正式流量设置前还需在代表性 mix 上做持续到达校准。
+In the long-tool probe, the maximum admission wait was 46.54 seconds. The run accumulated 154.40 idle worker-slot-seconds with both a full cap and an admission backlog. In the first calibration, FIFO throughput at `C=1/2/4` was approximately 1.10/1.49/2.55 tasks/s on the same eight-task burst. At `C=4`, p50 and p95 API service times were 0.830 and 1.023 seconds. The 2.55 tasks/s figure estimates capacity for a small burst. Calibrate sustained arrivals on a representative mix before setting the formal arrival rates.
 
-## 第二阶段：开发场景对照
+## Stage 2 — Development workload comparisons
 
-以下为 C=4 的单次配对试跑，左值是 FIFO，右值是该场景的候选策略。三对共有 192 个任务、498 个请求，全部完成。各对的输入、实际输出 token 数与算术检查结果一致，全部 192 个任务通过检查。峰值显存 3832–3836 MiB。
+Each row shows one paired pilot at `C=4`, with FIFO on the left and the candidate on the right. The three pairs completed all 192 tasks and 498 requests. Inputs, actual output token counts, and arithmetic outcomes matched within each pair. All 192 tasks passed the checks. Peak GPU memory was 3,832–3,836 MiB.
 
-| 场景与候选策略 | 机制 | 平均任务时间（秒） | p95 任务时间（秒） | tasks/s |
+| Scenario and candidate | Mechanism | Mean task time (s) | p95 task time (s) | Tasks/s |
 | --- | --- | ---: | ---: | ---: |
-| 分波到达，纯后续步优先 | 10 个任务共发生 34 次插队 | 3.22 → 3.94 | 9.47 → 8.58 | 1.900 → 1.930 |
-| 突发到达，K=4 | 28 个任务等启动，最长 12.06 秒 | 6.68 → 7.50 | 14.63 → 13.62 | 1.981 → 2.113 |
-| 突发到达 + 长工具等待，K=4 | 28 个任务等启动，最长 48.15 秒 | 10.80 → 31.03 | 36.29 → 61.68 | 0.826 → 0.397 |
+| Wave arrivals, continuation-first without guards | 34 bypasses across 10 tasks | 3.22 → 3.94 | 9.47 → 8.58 | 1.900 → 1.930 |
+| Burst arrivals, K=4 | 28 tasks waited to start, with a maximum wait of 12.06 s | 6.68 → 7.50 | 14.63 → 13.62 | 1.981 → 2.113 |
+| Burst arrivals with long tool waits, K=4 | 28 tasks waited to start, with a maximum wait of 48.15 s | 10.80 → 31.03 | 36.29 → 61.68 | 0.826 → 0.397 |
 
-分波场景能测到公平性取舍。纯优先下单步任务的逐任务 slowdown p95 为 2.72 倍，同时所有任务的 p95 下降。长工具场景使用与短工具突发对照完全相同的外部到达与模型输入，工具间隔为 4.15 秒。K=4 时有启动积压且 K 已满，累计出现约 154.77 个 worker-slot-seconds 的空闲。低负载对照通过本地 mock，真实模型的低负载 manifest 已生成，留待开发集复跑。
+The wave scenario exposed a fairness tradeoff. Continuation-first without guards lowered overall p95 while the paired single-step slowdown p95 reached 2.72×. The long-tool scenario shared external arrivals and model inputs with the short-tool burst comparison and used a 4.15-second tool gap. At `K=4`, it accumulated approximately 154.77 idle worker-slot-seconds with a full cap and an admission backlog. The low-load control passed locally with the mock backend. The real-model low-load manifest was ready for development runs.
 
-下一轮先在分波与低负载场景筛选 burst 和 aging。再在两种工具间隔下比较 K=C、2C、4C 与无限制。用多次重复检查配对延迟、长短任务的公平性与质量后，冻结策略和新测试集。这里的单次结果用于确认实验场景与暴露代价。
+The next stage first screens burst and aging guard settings on wave and low-load scenarios. It then compares `K=C`, `2C`, `4C`, and unlimited admission at both tool gaps. After repetitions assess paired latency, fairness for short and long tasks, and quality, freeze the policy and a fresh test set. The single-run results here establish that the workloads exercise the mechanisms and expose their costs.
 
-## 第三阶段：开发集选参入口
+## Stage 3 — Development tuning entry point
 
-`experiments.ready_round2_tune` 每个条件重复两次，每个场景 24 个任务。先在分波和突发场景各运行 C=1、2、4 的原始 FIFO，选定同一个 C，再从该基线实测的 API 服务时间重算 S95。排序筛选比较纯后续步优先、B=1/3 和 T=1/4 倍 S95。最多两个在分波上通过筛选的候选进入低负载复核。启动限制独立检查 K=C、2C、4C 和无限制，覆盖相同输入与到达的短工具和长工具场景。若两个机制分别通过，再确认组合。初始的 RR、B=7 与 T=16 倍 S95 留作后续扩展。
+`experiments.ready_round2_tune` repeats each condition twice with 24 tasks per scenario. It first runs the original FIFO at `C=1`, `2`, and `4` on wave and burst arrivals, chooses one `C`, and recalculates S95 from the measured API service times. The ordering screen compares continuation-first without guards, burst limits of 1 and 3, and aging thresholds of 1 and 4 times S95. Up to two candidates that pass the wave screen advance to a low-load check. The admission experiments independently compare `K=C`, `2C`, `4C`, and unlimited admission at short and long tool gaps with matched inputs and arrivals. If both mechanisms pass independently, the next step is a combined check. Round-robin, `B=7`, and `T=16` times S95 remain possible extensions.
 
-每个场景取配对重复的中位比值，各场景等权。选择要求平均任务时间至少低 2%，同时满足每个场景吞吐至少 95%、整体 p95 至多 110%、八步任务和单步任务的配对 slowdown p95 分别至多 1.25 倍和 1.50 倍。在开发试跑中逐任务检查完成、算术结果、输入与实际输出预算。候选需观测到排序越过或启动阻塞。评分规则、配置、原始输出和冻结选择随运行保存。
+Each scenario receives equal weight and uses the median ratio across paired repetitions. Selection requires at least a 2% reduction in mean task time. Each scenario must retain at least 95% of FIFO throughput and keep overall p95 at or below 110%. The paired slowdown p95 limits are 1.25× for eight-step tasks and 1.50× for single-step tasks. The development runs check completion, arithmetic outcomes, inputs, and actual output budgets per task. An eligible candidate must produce an observable bypass or admission block. The scoring rules, configuration, raw output, and frozen selection are saved with the run.
 
-### 真实 Qwen 结果
+### Real Qwen results
 
-38 次开发运行，912 个任务和 2432 个模型请求全部完成。864 个任务通过算术检查。核验了 manifest、逐请求输入和实际输出预算、零缓存复用、调度事件及原始数据完整性。真实模型服务已退出。峰值显存为 3830–3836 MiB。
+All 912 tasks and 2,432 model requests completed across 38 development runs. Arithmetic checks passed for 864 tasks. Verification covered manifests, per-request inputs and actual output budgets, zero cache reuse, scheduling events, and raw-data integrity. The model server exited after completion. Peak GPU memory was 3,830–3,836 MiB.
 
-- **FIFO 基线。** 在分波和突发到达场景，C=1、2、4 各运行四次。冻结 C=4。该基线的 API 服务时间 p95 为 1.377 秒，两个 aging 配置使用 1.377 和 5.507 秒。
-- **排序。** 五个候选在两次分波试跑中均发生插队。纯优先共插队 42 次，整体完成时间 p95 降低 27.4%，平均完成时间增加 15.2%，单步配对 slowdown p95 为 3.14 倍。B=1 将后者降到 2.04 倍，仍高于 1.50 倍上限。其余候选也超过单步上限，并且全组平均完成时间增加 11.2%–17.3%。低负载运行了两次 FIFO，排序候选在首轮筛选后全部淘汰。
-- **启动限制。** 三种 K 在短、长工具场景都产生实际启动阻塞。长工具场景下，K=4 的吞吐下降 43.1%、p95 增加 50.8%，最长启动等待约 35.0 秒。K=8 的吞吐下降 13.9%。K=16 在短工具场景的 p95 改善约 10.7%，两种场景的平均完成时间基本持平，并观测到配对算术检查变化。
-- **冻结结果。** FIFO、C=4、K 无限制。本轮证据来自开发集和每条件两次重复。独立测试还未开始。
+- **FIFO baseline.** The wave and burst scenarios provided four runs per concurrency level at `C=1`, `2`, and `4`. The selected baseline used `C=4`. Its API service p95 was 1.377 seconds, yielding aging thresholds of 1.377 and 5.507 seconds.
+- **Ordering.** All five candidates bypassed requests in both wave trials. Continuation-first without guards produced 42 bypasses and reduced overall completion p95 by 27.4%. Mean completion time increased by 15.2%, and paired single-step slowdown p95 was 3.14×. `B=1` reduced that slowdown to 2.04×, above the 1.50× limit. The remaining candidates also exceeded the single-step limit and increased mean completion time by 11.2%–17.3%. The low-load stage ran FIFO twice after all ordering candidates failed the first screen.
+- **Admission limits.** All three finite `K` values caused admission blocking at both tool gap settings. With long tool waits and `K=4`, throughput fell 43.1%, p95 increased 50.8%, and the maximum admission wait was approximately 35.0 seconds. At `K=8`, throughput fell 13.9%. At `K=16`, short-tool p95 improved by approximately 10.7%, mean completion time was roughly unchanged in both scenarios, and some paired arithmetic outcomes differed.
+- **Frozen selection.** FIFO with `C=4` and unlimited `K`. These findings came from the development set with two repetitions per condition. Held-out testing was pending when this pilot was recorded.
 
-结果目录 `results/phase2-ready-round2-tune-qwen-20261126/` 包含源码和原始记录归档、`results/selection_spec.json`、`results/paired_comparisons.csv` 和 `results/frozen_selection.json`。
+The `results/phase2-ready-round2-tune-qwen-20261126/` directory contains the source and raw-data archives, `results/selection_spec.json`, `results/paired_comparisons.csv`, and `results/frozen_selection.json`.
 
-## 数据设计
+## Workload design
 
-v1 每批 12 个任务。除纯单步外，其余每批为 4 个单步和 8 个三步任务。标准混合、上下文增长和长工具场景都在同一时刻到达。旧数据保留用于解释原结果。新问题需要新的**调度 workload manifest**，其中每个任务的任务 ID、步骤、输入、外部到达时间和步骤间工具等待都可复现。
+Version 1 used batches of 12 tasks. Each mixed batch contained four single-step tasks and eight three-step tasks. The standard mix, context-growth, and long-tool scenarios used simultaneous arrivals. These workloads remain available for interpreting the earlier results. Version 2 uses reproducible workload manifests with task IDs, steps, inputs, external arrival times, and tool waits between steps.
 
-v2 每批 32 个任务，含 19 个单步、8 个三步和 5 个八步，合计 83 个模型请求。沿用可自动检查的合成算术任务，独立分配两类提示长度和三档输出预算。四类场景构成两组配对。
+Each v2 batch contains 32 tasks and 83 model requests across 19 single-step, eight three-step, and five eight-step tasks. The tasks still use synthetic arithmetic with automatic answer checks. Two prompt lengths and three output budgets vary independently. The four scenarios form two matched comparisons.
 
-| 配对 | 保持相同 | 实验因素 |
+| Pair | Shared inputs | Experimental factor |
 | --- | --- | --- |
-| low 与 competition | 任务、步骤、内容、生成设置 | 低速平滑到达，与首波 4 个、次波 8 个、随后按设定间隔到达的计划 |
-| burst 与 long-tools | 任务、步骤、内容、生成设置、外部到达时间 | 步骤间 0 秒，或校准服务时间 p50 的 5 倍 |
+| low and competition | Tasks, steps, content, generation settings | Smooth low-rate arrivals versus waves of four and eight tasks followed by paced arrivals |
+| burst and long-tools | Tasks, steps, content, generation settings, external arrivals | Inter-step gaps of zero or five times the calibrated service-time p50 |
 
-最初只提高到达速率时，mock 的 FIFO 观察到 2 次竞争，纯优先没有实际插队。改成双波后，mock 纯优先实测 21 次插队，低负载场景仍为 0 次。简单的速率标签不足以证明某个 workload 产生了目标竞争，应继续按事件检查。
+The first mock workload increased only the arrival rate. FIFO recorded two competition opportunities and continuation-first made zero actual bypasses. Switching to two waves produced 21 bypasses under continuation-first and zero under low load. Use event records to confirm that a workload actually produces the intended competition.
 
-已验证开发集与测试集生成器使用独立 seeds 和任务 ID。后续在性能测试前冻结测试 manifests。真实场景的代表性可用完整 trace session 补测，保留上下文和步骤间隔。测试语义质量或真实工具调用时，需要带工具结果和可验证目标的任务。
+The development and test generators use separate seeds and task IDs. Freeze test manifests before measuring performance. Full trace sessions can extend coverage of representative workloads while preserving context and step timings. To test semantic quality or actual tool calling, use workflows with tool results and verifiable goals.
 
-## 复现
+## Reproduction
 
-从仓库根目录执行。实际 Qwen 运行需提供模型二进制和文件路径，单卡运行，指定空闲 loopback 端口。
+Run from the repository root. Real Qwen runs require paths to the model server binary and model file, a single GPU, and a free loopback port.
 
 ```bash
 python -m experiments.ready_round2 --out results/round2-mock-pilot
@@ -82,4 +82,4 @@ python -m experiments.ready_round2_tune \
   --out results/round2-mock-tune
 ```
 
-真实运行保存在 `results/phase2-ready-round2-qwen-20261126/` 和 `results/phase2-ready-round2-qwen-workloads-20261126/`。两份目录包含来源快照、原始请求和任务事件、模型服务配置、GPU 监控和退出状态。
+The real runs are in `results/phase2-ready-round2-qwen-20261126/` and `results/phase2-ready-round2-qwen-workloads-20261126/`. Both directories include the source snapshot, raw requests and task events, model server configuration, GPU telemetry, and exit status.

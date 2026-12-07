@@ -1,88 +1,88 @@
-# Phase 1 配置下的 ready-step 实验
+# Ready-step experiments under the Phase 1 configuration
 
-## 对照范围
+## Setup and comparisons
 
-AWS L4 上运行 Qwen3-1.7B Q8_0，固定两个 llama.cpp slots，总 context 4096，每 slot 2048 tokens。Phase 1 的 `FIFOScheduler` 和 microbenchmark suite 定义保持一致。先按原套件 warmup，在原 `isolated_steps` 和 `isolated_tool_delay` 各复跑一次。原 Phase 1 报告包含更多套件和重复，本次复现覆盖其中这两组。
+The experiments used Qwen3-1.7B Q8_0 on an AWS NVIDIA L4, with two llama.cpp slots and a total context of 4,096 tokens, or 2,048 tokens per slot. We used the Phase 1 `FIFOScheduler` and microbenchmark definitions. After the original warmup, we reran `isolated_steps` and `isolated_tool_delay` once each. This reproduction covers two of the suites and repetitions in the Phase 1 report.
 
-新版调度实验先在开发集重复比较 FIFO `C=1/2`。使用选定的 C 配对测所有同场景策略，每条件两次、每次 12 个任务。相同场景配对使用相同输入、到达、生成预算和工具间隔。在运行测试前保存策略、到达参数和 workload hash。主线关闭前缀复用。检查聊天模板计入后实际输入 token 与配置的输出预算之和是否适配 slot。
+For the scheduling experiments, we first ran repeated development comparisons of FIFO at `C=1` and `C=2`. Using the selected `C`, we paired policies within each scenario, with two repetitions per condition and 12 tasks per repetition. Each pair shared inputs, arrivals, generation budgets, and tool gaps. We saved the policy, arrival parameters, and workload hashes before testing. The main experiments disabled prefix reuse. We checked that the actual input token count, including the chat template, and the configured output budget fit within a slot.
 
-| 实验 | 共同设置 | 候选 |
+| Experiment | Shared setup | Candidates |
 | --- | --- | --- |
-| 先到的是快结束的任务 | 首波两个 2 步任务，后面有多步与单步任务 | FIFO、纯后续步优先、最后一步优先 |
-| 先到的是长任务 | 首波两个 8 步任务，后面主要是单步任务 | FIFO、纯后续步优先、最后一步优先 |
-| 工具间隔敏感性 | 三个间隔共享同一组步骤、输入和到达时间 | FIFO 与 K=C，分别跑 0.05、约 0.72、约 4.06 秒 |
+| Nearly finished tasks arrive first | Two two-step tasks in the first wave, followed by a mix of multi-step and single-step tasks | FIFO, continuation-first, and final-step priority |
+| Long tasks arrive first | Two eight-step tasks in the first wave, followed mostly by single-step tasks | FIFO, continuation-first, and final-step priority |
+| Sensitivity to tool waits | Identical steps, inputs, and arrivals at all three intervals | FIFO and K=C at 0.05, approximately 0.72, and approximately 4.06 seconds |
 
-最后一步由 runner 从已知流程标记。请求必须已经就绪。队首也能直接完成任务，或队首是否为最后一步未知时，沿用 FIFO。若队首已等待两个校准服务时间 p95，也沿用 FIFO。aging 从请求就绪入队起算，工具间隔决定请求何时会就绪。调度器可以根据状态做选择，无需预测工具结束时间。
+The runner marks the final step for known workflows. Requests must be ready to enter the queue. The scheduler serves the FIFO head if it can finish its task, if its final-step status is unknown, or if it has already waited twice the calibrated service-time p95. Aging starts at ready-queue entry. The tool gap determines when a dependent request becomes ready, so the scheduler can make decisions from current state.
 
-## 结果
+## Results
 
-Phase 1 原 `isolated_steps` 与 `isolated_tool_delay` 复跑共有 32 个任务和 80 个请求，全部成功。两组独立套件的吞吐分别为 2.69 和 1.80 tasks/s。两个 slot 由当前服务确认为各 2048 tokens。新版对照的开发校准选中 `C=2`。该 C 的 API 服务时间 p50 和 p95 分别为 0.411 与 0.856 秒，最后一步策略的 aging 阈值为约 1.713 秒。
+The original Phase 1 reruns of `isolated_steps` and `isolated_tool_delay` completed all 32 tasks and 80 requests. The suites ran at 2.69 and 1.80 tasks/s, respectively. The server confirmed two slots of 2,048 tokens each. Development calibration selected `C=2`, with API service p50 and p95 of 0.411 and 0.856 seconds. The final-step policy used an aging threshold of approximately 1.713 seconds.
 
-下表以同一 workload 的原始 FIFO 实测作为参照。百分比为两个配对重复的变动中位数。单步 slowdown 指逐任务计算候选/FIFO，再取单步组 p95。
+The following table uses the original FIFO measurement on the same workload as the reference. Percentages are medians across two paired runs. Single-step slowdown is the p95 of per-task candidate-to-FIFO completion-time ratios for single-step tasks.
 
-| 场景与策略 | 平均任务时间 | 整体 p95 | 吞吐 | 单步 slowdown p95 |
+| Scenario and policy | Mean task time | Overall p95 | Throughput | Single-step slowdown p95 |
 | --- | ---: | ---: | ---: | ---: |
-| 快结束任务先到，纯后续步优先 | −20.3% | −3.4% | −4.7% | 2.66× |
-| 快结束任务先到，最后一步优先 | −14.5% | −1.2% | −2.0% | 1.48× |
-| 长任务先到，纯后续步优先 | +28.8% | −0.1% | +0.2% | 5.33× |
-| 长任务先到，最后一步优先 | −11.5% | −0.1% | +0.9% | 1.46× |
+| Nearly finished tasks first, continuation-first | −20.3% | −3.4% | −4.7% | 2.66× |
+| Nearly finished tasks first, final-step priority | −14.5% | −1.2% | −2.0% | 1.48× |
+| Long tasks first, continuation-first | +28.8% | −0.1% | +0.2% | 5.33× |
+| Long tasks first, final-step priority | −11.5% | −0.1% | +0.9% | 1.46× |
 
-最后一步优先在两种 workload 分别发生 16 和 14 次实际改序。前一场景中纯优先的平均收益更大，最后一步优先下的单步尾部等待更低。后一场景中，最后一步优先能让单步任务及时收尾，纯优先会让早到的八步任务反复跳过新任务。整体 p95 变化小，收益集中在平均和中位完成时间。
+Final-step priority reordered 16 and 14 requests in the two workloads, respectively. When nearly finished tasks arrived first, continuation-first improved the mean more, while final-step priority produced lower tail waits for single-step tasks. When long tasks arrived first, final-step priority let single-step tasks finish sooner. Continuation-first let the early eight-step tasks repeatedly bypass new arrivals. Changes in overall p95 were small. Most gains were in mean and median completion time.
 
-### 工具间隔与启动限制
+### Tool gaps and admission limits
 
-| 间隔 | K=2 的平均任务时间 | K=2 的整体 p95 | K=2 的吞吐 | K=2 最长启动等待 |
+| Gap | K=2 mean task time | K=2 overall p95 | K=2 throughput | Maximum K=2 admission wait |
 | --- | ---: | ---: | ---: | ---: |
-| Phase 1 的 0.05 秒 | −9.5% | −2.4% | −1.3% | 4.12 秒 |
-| trace 中位数约 0.72 秒 | +50.9% | +50.8% | −35.3% | 6.66 秒 |
-| trace p90 约 4.06 秒 | +222.4% | +125.4% | −55.6% | 20.01 秒 |
+| Phase 1, 0.05 s | −9.5% | −2.4% | −1.3% | 4.12 s |
+| Trace median, approximately 0.72 s | +50.9% | +50.8% | −35.3% | 6.66 s |
+| Trace p90, approximately 4.06 s | +222.4% | +125.4% | −55.6% | 20.01 s |
 
-每个间隔下，K=2 的两次重复共有 20 个任务在启动前被阻塞。最长间隔下单次累计有 32.46 个 worker-slot-seconds 空闲，此时 K 已满且有未启动任务等待。两组的实际等待中位数分别约为 50.5、716.6 和 4057.2 毫秒。Phase 1 的 50 毫秒条件适合测短间隔对照，典型和偏长间隔下需分别报告启动限制的代价。
+At each gap, 20 tasks across the two `K=2` repetitions waited for admission. At the longest gap, a run accumulated 32.46 idle worker-slot-seconds with both a full cap and an admission backlog. Median observed waits for the three settings were approximately 50.5, 716.6, and 4,057.2 milliseconds. The Phase 1 setting of 50 milliseconds serves as the short-gap control. The two longer settings show the admission cost at typical and longer trace gaps.
 
-新版对照共 28 次运行、336 个任务和 680 个模型请求，全部完成，334 个任务通过算术检查。两个未通过来自长任务先到的纯后续步优先配置。最后一步优先对应的配对算术结果一致。逐请求输入和实际输出预算一致，cache_n 均为零。最大的实际输入加输出预算为 665 tokens，峰值显存 2480–2488 MiB。这组 workload 能说明排序和等待机制，尚未覆盖接近 2048-token slot 上限的压力。已核验服务关闭与 GPU 释放。
+The 28 new comparison runs completed all 336 tasks and 680 model requests. Arithmetic checks passed for 334 tasks. Both failures occurred under continuation-first when long tasks arrived first. Paired arithmetic outcomes matched for final-step priority. Per-request inputs and realized output budgets matched, and `cache_n` was zero. The largest actual input plus output budget was 665 tokens, and peak GPU memory was 2,480–2,488 MiB. These workloads exercise ordering and waits with ample room in a 2,048-token slot. We verified server shutdown and GPU cleanup.
 
-## 数据审查
+## Workload audit
 
-- **Phase 1 合成套件。** 原设置含 1/3 步任务，固定工具等待为 0 或 0.05 秒，并有独立工具延迟套件。runner 使用 sleep 模拟工具等待。
-- **Phase 2 v1 独立测试。** 全部五个 manifest。每批 12 个任务，除全单步一组外为 4 个单步、8 个三步。等待主要为 0/0.05 秒，长工具组为 1 秒。prompt 和算术答案预先生成。
-- **Phase 2 v2 开发数据。** 24 个任务的调参集有 14 个单步、6 个三步和 4 个八步。工具敏感性对照采用 0 秒和 4.152 秒。4.152 秒来自当时 Qwen 请求服务时间 p50 的五倍。排序实验使用分波到达，工具敏感性实验到达时间一致。合成数据没有 API 工具执行、工具输出内容反馈或执行失败复现。
-- **完整 32k trace。** 审查了 376 个完整会话、9496 条请求。164 个会话的历史含 tool 角色。后续请求中有 2812 条满足“新增历史以 tool 结果结束”的标记。其间隔 p25/p50/p90/p95 为 0.091/0.716/4.057/6.446 秒。所有后续请求的间隔 p50/p90 为 0.705/2.257 秒。pre_gap 是上次响应结束到下一次请求发送的时间，可以包含工具、应用处理和其它等待。
-- **上下文适配。** 按 trace 记录的、含聊天模板的 Qwen 输入 token 加输出长度计算，完整会话满足每一步都不超过 2048 tokens 的数量为 0/376。此次采用 trace 分位点构造固定延迟对照。它覆盖一个典型值和一个偏长值，无需假定这一小批合成任务复现了真实 trace 的分布、工具功能和上下文增长。
+- **Phase 1 synthetic suites.** The original settings used one- and three-step tasks, fixed tool waits of 0 or 0.05 seconds, and a separate tool-delay suite. The runner simulated tool waits with sleep.
+- **Phase 2 v1 held-out workloads.** The audit covered all five manifests. Each batch had 12 tasks. The mixed batches had four single-step and eight three-step tasks. Tool waits were mostly 0 or 0.05 seconds, with 1 second in the long-tool group. Prompts and arithmetic answers were generated in advance.
+- **Phase 2 v2 development workloads.** The 24-task tuning mix had 14 single-step, six three-step, and four eight-step tasks. The tool sensitivity comparison used 0 and 4.152 seconds. The latter was five times the Qwen request service p50 measured at the time. Ordering experiments used waves. Tool sensitivity pairs shared arrivals. These workloads simulated tool waits with scripted inputs. API tool execution, tool-result feedback, and tool failures were outside their scope.
+- **Full 32k trace.** The audit covered 376 complete sessions and 9,496 requests. The history included a tool role in 164 sessions. In 2,812 follow-up requests, the newly added history ended with a tool result. The p25, p50, p90, and p95 gaps for those requests were 0.091, 0.716, 4.057, and 6.446 seconds. The corresponding p50 and p90 for all follow-up requests were 0.705 and 2.257 seconds. The `pre_gap` interval runs from the end of a response to the next request and can include tool latency, application processing, and other waits.
+- **Context fit.** In 0 of 376 complete sessions did every step fit within 2,048 tokens when adding recorded Qwen input tokens, including the chat template, and output length. The synthetic comparison uses trace percentiles as fixed delays to represent typical and longer waits. The full trace distribution, tool behavior, and context growth require broader workloads.
 
-## 复现入口
+## Reproduction entry points
 
-`experiments.audit_ready_workloads` 读取 manifest 和 trace 的聚合字段，角色以外的消息内容不进入统计。 `experiments.phase1_reference` 复跑原始两组套件。 `experiments.ready_phase1_aligned` 读取 audit 输出，执行开发校准与配对比较。各入口提供 `--help`。数据输出目录分别为 `results/phase1-aligned-audit-20261127/`、`results/phase1-aligned-reference-20261127/` 和 `results/phase1-aligned-qwen-20261127/`。
+`experiments.audit_ready_workloads` reads manifests and aggregate trace fields. It uses message roles for the audit. `experiments.phase1_reference` reruns the two original suites. `experiments.ready_phase1_aligned` reads the audit output and runs development calibration and paired comparisons. Each entry point accepts `--help`. Output directories for these runs are `results/phase1-aligned-audit-20261127/`, `results/phase1-aligned-reference-20261127/`, and `results/phase1-aligned-qwen-20261127/`, respectively.
 
-## 进一步的独立验证
+## Further held-out validation
 
-`experiments.ready_validation` 读取上轮冻结参数，使用 2 slots、总 context 4096、C=2、K 无限制，以及 1.713 秒 aging。每个场景有三个新的种子，每个种子 24 个任务，FIFO 和最后一步优先使用相同输入及到达和等待计划。两种策略的顺序交替，12 对按固定种子打乱。近上限场景对真实服务调用模板与 tokenizer，按输入和输出预算之和校验长度，所有其他请求也记录真实 token。工具等待仍使用模拟，以 Phase 1 的 0.05 秒和 trace 的 0.716、4.057 秒构成不同延迟。
+`experiments.ready_validation` loads the frozen parameters from the previous round. It uses two slots, a total context of 4,096 tokens, `C=2`, unlimited `K`, and 1.713-second aging. Each scenario uses three fresh seeds and 24 tasks per seed. FIFO and final-step priority share inputs, arrivals, and wait schedules. Policy order alternates, and the 12 pairs are shuffled using a fixed seed. The near-limit scenario uses the live server's chat template and tokenizer to check that input plus output budget fits. The other requests also record actual token usage. Tool waits are simulated at the Phase 1 gap of 0.05 seconds and the trace gaps of 0.716 and 4.057 seconds.
 
-有竞争场景的平均延迟改善门槛为 2%，低负载允许最多 5% 的平均延迟增加。每场景还检查全体 p95 不超过 FIFO 的 110%、吞吐至少 95%、单步和八步配对 slowdown p95 至多 1.50 和 1.25，核对完成数、输入、实际输出预算和配对算术质量。分位数按每对运行计算，最终取三对的中位数。原始数据保存在 `results/phase1-heldout-qwen-20261127/`。
+Mean latency must improve by at least 2% under contention, and low-load mean latency may increase by up to 5%. The checks also require overall p95 at most 110% of FIFO, throughput at least 95%, and paired slowdown p95 at most 1.50× for single-step tasks and 1.25× for eight-step tasks. We verify completion counts, inputs, actual output budgets, and paired arithmetic quality. We compute percentiles within each paired run and report the median across three pairs. Raw data is in `results/phase1-heldout-qwen-20261127/`.
 
-`experiments.ready_tool_smoke` 单独用 Qwen 的结构化工具请求读取一个受控本地 fixture，检查工具完成前后进入 ready queue 的时机。这个验证使用独立的小型 adapter 携带结构化响应，并记录未知最后一步的队首回退行为。该流程的测量与 24 次性能对照分别保存。
+`experiments.ready_tool_smoke` separately uses a structured Qwen tool call to read a controlled local fixture and checks when the next model request enters the ready queue. A small adapter transports the structured response. The test also records the FIFO fallback when the head request has unknown final-step status. Measurements from this workflow and the 24 performance runs are saved separately.
 
-### 独立验证结果
+### Held-out results
 
-24 次真实模型运行共完成 576 个任务和 1164 个请求。所有任务均通过算术检查，无输出预算差异。真实近上限请求的输入加输出预算为 1540–1850 tokens。所用原始 FIFO、冻结策略、manifest hash、输出长度、零前缀复用、实际调度事件和 GPU 退出状态已独立核验。每次运行的峰值显存范围为 2480–2488 MiB。
+The 24 real-model runs completed all 576 tasks and 1,164 requests. All tasks passed arithmetic checks and had matching output budgets. Actual inputs plus output budgets for near-limit requests were 1,540–1,850 tokens. Independent checks covered the original FIFO, frozen policy, manifest hashes, output lengths, zero prefix reuse, scheduling events, and GPU cleanup. Sampled peak GPU memory for each run was 2,480–2,488 MiB.
 
-| 场景 | 平均完成时间 | 整体 p95 | 吞吐 | 单步 slowdown p95 | 改序次数 |
+| Scenario | Mean completion time | Overall p95 | Throughput | Single-step slowdown p95 | Reorders |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 收尾竞争 | −5.60% | −1.81% | −1.18% | 1.016× | 24 |
-| 长任务先到 | −2.06% | −0.29% | +0.24% | 1.010× | 23 |
-| 低负载 | +0.05% | <0.01% | <0.01% | 1.007× | 0 |
-| 近上下文上限 | −2.26% | −0.40% | +0.24% | 0.997× | 9 |
+| Completion contention | −5.60% | −1.81% | −1.18% | 1.016× | 24 |
+| Long tasks arrived first | −2.06% | −0.29% | +0.24% | 1.010× | 23 |
+| Low load | +0.05% | <0.01% | <0.01% | 1.007× | 0 |
+| Near the context limit | −2.26% | −0.40% | +0.24% | 0.997× | 9 |
 
-四个场景都通过冻结标准。三个有竞争的场景各有三对不同种子的平均完成时间缩短。独立样本上的收益集中在平均完成时间，整体 p95、吞吐和显存变化小。低负载中没有优先机会，观测到的平均变化约为 +0.05%。可复现证据是固定输出预算的合成工作负载，工具冒烟只验证调度边界。
+All four scenarios passed the frozen criteria. Mean completion time fell in all three seed pairs in each contended scenario. The gains were concentrated in mean completion time. Overall p95, throughput, and GPU memory changed little. There were zero opportunities to reorder at low load, with a mean latency change of approximately +0.05%. These performance results use synthetic workloads with fixed output budgets. The tool smoke test verifies the scheduling boundary.
 
-真实工具流程在显式设置 `chat_template_kwargs.enable_thinking=false` 后通过。首跑只依赖提示中的 `/no_think`，调用出现在 reasoning 字段。复测返回结构化 `tool_calls`，读取 fixture 得到 7319，Qwen 用工具结果完成回答。工具等待期间独立请求照常执行，下一步的 ready 事件晚于工具返回，最后一步未知的队首保持 FIFO。成功证据在 `results/phase1-tool-smoke-retry-qwen-20261127/measurements/smoke_result.json`。
+The live tool workflow passed after explicitly setting `chat_template_kwargs.enable_thinking=false`. The first run used `/no_think` in the prompt and received the call in the reasoning field. The rerun returned structured `tool_calls`. The fixture lookup returned 7319, which Qwen used in the answer. An independent request ran while the tool waited, the next ready event followed the tool result, and an unknown final-step status at the queue head preserved FIFO order. Evidence is in `results/phase1-tool-smoke-retry-qwen-20261127/measurements/smoke_result.json`.
 
-## 真实工具调用的配对实验
+## Paired experiments with actual tool calls
 
-每批 18 个任务，包括 6 个直接回答、8 个单次查询和 4 个连续两次查询。每次查询均由 Qwen 生成结构化 `read_fixture(color)` 调用，runner 验证函数及其参数，再在线程中读取本地 JSON 文件。模型收到带有原调用 ID 的工具结果后继续下一步。两次查询的任务要求按调用顺序给出两个数字。工具没有人为延迟。每个任务的步骤数由工作流预先确定。
+Each batch contains 18 tasks. Six ask for a direct response, eight perform one lookup, and four perform two consecutive lookups. Qwen generates a structured `read_fixture(color)` call. The runner validates the function and arguments, then reads local JSON on a separate thread. The model receives the result with the original tool call ID before continuing. For two-lookup tasks, the expected answer lists both numbers in call order. These experiments use no injected tool delay. Each workflow defines its number of steps in advance.
 
-三个新种子分别在低负载（每 0.95–1.10 秒到达一个任务）、持续到达（每 0.09–0.14 秒一个）和突发到达（每 0.60 秒一波，每波六个）下运行。每个种子跨场景复用任务内容，只改变到达计划。两种调度策略在每对试验中使用相同输入和参数，配对顺序交替，试验块随机排序。每次运行单独启动服务并预热两次。配置沿用两个 2048-token slots、C=2、K 无上限、aging 1.713 秒。模型温度为零，允许自然结束输出。主指标采用每个种子内的平均任务完成时间比，再取三个种子的中位数。另行统计实际输出 token、答案中的数字及顺序、单步与双工具任务的配对 slowdown。
+Three fresh seeds cover low load with arrivals 0.95–1.10 seconds apart, sustained arrivals 0.09–0.14 seconds apart, and bursts of six tasks every 0.60 seconds. Each seed shares task content across scenarios with different arrival schedules. Policies share inputs and parameters within each pair. Policy order alternates, and blocks are shuffled. Each run launches a server and warms it up twice. The setup uses two 2,048-token slots, `C=2`, unlimited `K`, and 1.713-second aging. The model uses temperature zero and may end generation naturally. The primary metric is the median ratio of mean task completion time across the three seeds. We also report actual output tokens, answer values and order, and paired slowdown for single-step and two-tool tasks.
 
-在仓库根目录运行以下命令。`SERVER_BIN` 和 `MODEL` 分别是 llama-server 和 Qwen3-1.7B Q8_0 文件路径。`OUT` 指向新目录。归档包含原始试验和配对统计。[18 次初始 AWS 运行](../artifacts/ready-step/initial-18-runs.tar.gz)
+Run the following commands from the repository root. Set `SERVER_BIN` and `MODEL` to the llama-server and Qwen3-1.7B Q8_0 paths, and set `OUT` to a new directory. The archive contains raw runs and paired statistics. [18 initial AWS runs](../artifacts/ready-step/initial-18-runs.tar.gz)
 
 ```sh
 python -m experiments.ready_tool_trials --out "$OUT" \
@@ -91,18 +91,18 @@ python -m experiments.ready_tool_trials --out "$OUT" \
 python -m experiments.audit_ready_tool_trials "$OUT"
 ```
 
-### 配对结果
+### Paired results
 
-18 次正式运行共完成 324/324 个任务、612/612 个模型请求、288/288 次真实查询，超时为零。审计逐请求核对了输入、工具调用 ID 与返回值的对应关系，以及下一步提交时工具已经返回。忽略模型生成的调用 ID 后，同一对的请求内容全部一致。每次运行的采样峰值显存为 2478–2480 MiB，最大输入加输出预算为 331 tokens。
+Across the 18 runs, all 324 tasks, 612 model requests, and 288 actual lookups completed, with zero timeouts. The audit verified request inputs, the mapping between tool call IDs and results, and that each tool returned before the next step was submitted. Request contents matched within each pair after normalizing generated call IDs. Sampled peak GPU memory was 2,478–2,480 MiB, and the largest input plus output budget was 331 tokens.
 
-| 到达模式 | 平均完成时间 | p50 | p95 | 吞吐 | 实际改序 | 双工具任务 slowdown p95 |
+| Arrival pattern | Mean completion time | p50 | p95 | Throughput | Reorders | Two-tool task slowdown p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 低负载 | +0.06% | −0.04% | +0.07% | <0.01% | 0 | 1.003× |
-| 持续到达 | −20.90% | −37.82% | +0.67% | +0.04% | 41 | 1.009× |
-| 突发到达 | −22.09% | −35.30% | +15.15% | −0.95% | 43 | 1.392× |
+| Low load | +0.06% | −0.04% | +0.07% | <0.01% | 0 | 1.003× |
+| Sustained arrivals | −20.90% | −37.82% | +0.67% | +0.04% | 41 | 1.009× |
+| Burst arrivals | −22.09% | −35.30% | +15.15% | −0.95% | 43 | 1.392× |
 
-持续与突发场景各三个种子的平均完成时间均缩短。84 次改序中，53 次推进了已得到工具结果的收尾步骤，31 次选择了可直接完成的单步任务。84 次机会均早于 aging 阈值。持续到达时，单步请求的排队 p95 从 882 降到 202 毫秒，突发时从 1200 降到 268 毫秒（每组取三个种子的中位数）。运行内工具实耗 p95 的场景中位数介于 0.23–2.89 毫秒，策略自身的选择耗时 p95 约 0.010–0.011 毫秒。突发场景的整体 p95 和双工具任务 slowdown 均超过上一轮独立验证所用的 1.10× 和 1.25× 参考线。
+Mean completion time fell for all three seeds under sustained and burst arrivals. Of 84 reorders, 53 advanced final steps with tool results and 31 selected single-step tasks that could finish immediately. All 84 opportunities preceded the aging threshold. The p95 queue wait for single-step requests fell from 882 to 202 milliseconds under sustained arrivals and from 1,200 to 268 milliseconds under bursts, using the median across three seeds. Scenario medians of per-run tool time p95 ranged from 0.23 to 2.89 milliseconds. Policy selection p95 was approximately 0.010–0.011 milliseconds. Under bursts, overall p95 and two-tool task slowdown exceeded the 1.10× and 1.25× thresholds used in the prior held-out validation.
 
-**输出质量。** 两种策略各自的 108/108 个工具任务均按正确顺序给出了所需数字。直接回答的数字检查通过数为 FIFO 48/54、最后一步优先 45/54。三项配对退化都来自同一个种子的直接回答，样例中模型将“重复数字码”理解为生成 Python 代码。严格要求只输出数字并以空白分隔时，两边都是 114/162。9 对实验共有 306 个配对请求，5 个的实际输出长度不同。总生成量为 FIFO 4753 tokens、最后一步优先 4762 tokens。在输出长度逐请求一致的四对有竞争实验中，平均完成时间仍下降 19.9%–24.6%。全部任务均进入延迟统计，包括答案未通过的任务。
+Both policies returned the required numbers in order for all 108 tool tasks. The direct-answer numeric check passed for 48 of 54 FIFO tasks and 45 of 54 final-step priority tasks. All three paired regressions came from direct answers at one seed. In the recorded examples, the model interpreted a request to repeat a numeric code as a request to write Python. Under the strict format of digits separated by whitespace, both policies passed 114 of 162 tasks. Five of 306 paired requests across nine pairs had different actual output lengths. FIFO generated 4,753 tokens and final-step priority generated 4,762. Mean completion time still fell by 19.9%–24.6% in the four contended pairs with identical lengths for every request. Latency statistics include every task, including failed answer checks.
 
-这组结果支持在短本地工具和就绪竞争下，通过改变顺序缩短平均完成时间。突发负载的长任务代价以及答案正确率的变化应与收益一同报告。每种场景仅三个种子，本轮未覆盖慢外部工具、未知步数或显存压力。冻结计划、原始请求及调度事件、逐对指标、交叉核验数据分别位于测量目录的 `frozen.json`、`runs/`、`pairs.json`、`audit.json`。
+These results show lower mean completion time under ready-queue contention with fast local tools. The burst result also shows higher latency for longer tasks and some variation in direct-answer quality. Each scenario uses three seeds. Slow external tools, unknown workflow lengths, and GPU memory pressure remain outside this workload. The measurement directory contains the frozen plan, raw requests and scheduling events, paired metrics, and audit results in `frozen.json`, `runs/`, `pairs.json`, and `audit.json`, respectively.

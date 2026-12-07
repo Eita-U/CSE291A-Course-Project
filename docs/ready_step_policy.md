@@ -1,6 +1,6 @@
 # Ready-step prioritization and controlled release (Yuchen)
 
-下一轮开发与实验请使用 [第二轮详细计划](ready_round2_plan.md)。本文继续保留现有实现语义、v1 协议和已完成结果，不代表第二轮功能已经实现。
+See the [Round 2 plan](ready_round2_plan.md) for the next development and evaluation stages. This document records the v1 implementation, protocol, and completed results.
 
 ## Scope
 
