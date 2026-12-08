@@ -27,6 +27,7 @@ limiting active tasks to two reduced throughput by **57.9%** with a
 0.716-second tool delay and **72.3%** with a 4.057-second tool delay,
 relative to unlimited active tasks.
 
+[Team integration runbook](docs/ready_step_integration.md) ·
 [Experiment details and reproduction](docs/ready_tool_fairness.md) ·
 [Paired results](artifacts/ready-step/fairness-summary.csv) ·
 [Raw measurements](artifacts/ready-step/fairness-69-runs.tar.gz)
