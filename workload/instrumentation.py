@@ -76,6 +76,8 @@ class TaskRecord:
     completion_tokens: int
     request_ids: list[str]
     error: str | None
+    admission_wait_ms: float = 0.0
+    task_admitted_time: str | None = None
     run_id: str | None = None
     trial_id: int | None = None
     suite: str | None = None
@@ -150,6 +152,8 @@ class InstrumentationRecorder:
         task_start_time: str,
         task_finish_time: str,
         task_duration_ms: float,
+        admission_wait_ms: float = 0.0,
+        task_admitted_time: str | None = None,
     ) -> TaskRecord:
         completed = list(request_records)
         if not completed:
@@ -173,6 +177,8 @@ class InstrumentationRecorder:
             task_start_time=task_start_time,
             task_finish_time=task_finish_time,
             task_duration_ms=task_duration_ms,
+            admission_wait_ms=admission_wait_ms,
+            task_admitted_time=task_admitted_time,
             tool_wait_ms_total=sum(item.tool_wait_ms for item in completed),
             queue_time_ms_total=sum(
                 float(item.timing_metadata.get("queue_time_ms") or 0) for item in completed
