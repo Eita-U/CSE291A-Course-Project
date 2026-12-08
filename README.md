@@ -149,6 +149,16 @@ SSH_HOST=ubuntu@<gpu-host> SSH_KEY=/path/to/private_key \
   bash scripts/run_phase2_shared_kv.sh
 ```
 
+## Ready-step priority and controlled release
+
+`ReadyStepScheduler` prioritizes ready final steps when they compete with
+earlier non-final steps. The runner supplies the known final step ID.
+The measured standalone setup used 18 tasks per seed, client concurrency 2,
+two inference slots, 4,096 context tokens, and prompt reuse disabled. The
+[team integration runbook](docs/ready_step_integration.md)
+gives the workload mix, arrival schedules, and a pilot configuration for the
+shared-KV adaptive server.
+
 ## Realistic Macrobenchmarks (Task 4)
 
 Prepare `data/processed/trace_32k.parquet` following [data/README.md](data/README.md).
