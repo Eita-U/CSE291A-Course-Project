@@ -32,6 +32,7 @@ class InferenceResponse(TypedDict):
     slot_id: NotRequired[int | None]
     slot_hit: NotRequired[bool]
     skips: NotRequired[int]
+    kv_estimate: NotRequired[int]
 
 
 @dataclass(frozen=True)

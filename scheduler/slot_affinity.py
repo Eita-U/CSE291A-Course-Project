@@ -16,13 +16,24 @@ overwrites the previous agent's context. This scheduler instead:
    free slot, held or not.
 
 ``slots`` must equal the server's ``--parallel``; slot i maps to id_slot i.
+
+With ``kv_budget`` (for llama.cpp's shared KV pool, ``--kv-unified``), the
+scheduler also tracks the tokens each slot holds and admits a request only if
+the pool stays within the budget:
+
+6. A request's size is estimated from its text length (characters per token
+   learned from earlier responses) plus ``max_tokens``.
+7. To make room, idle contexts are erased through ``evict(slot_index)``, least
+   recently used first and never a held slot. If a request still does not fit,
+   smaller requests behind it may go first; each such bypass counts as a skip,
+   and a request at the skip limit blocks the queue until it fits.
 """
 
 import asyncio
 import math
 from dataclasses import dataclass, field
 from time import perf_counter as _perf
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from .fifo import LLMBackend, _build_response, _Pending, _utc_now, _validate_result
 from .schemas import InferenceRequest, InferenceResponse, RequestStatus
@@ -36,25 +47,30 @@ class _Slot:
     last_used: float = 0.0
     hold_until: float = 0.0   # reserved for the owner's next step until then
     charged: set[str] = field(default_factory=set)  # requests already skipped by this hold
+    tokens: int = 0           # KV tokens held, or reserved while busy
 
 
 @dataclass
 class _Waiting:
     item: _Pending
     skips: int = 0
+    chars: int = 0
 
 
 class SlotAffinityScheduler:
     """Single-event-loop, single-use scheduler with the FIFOScheduler interface.
 
     Results add ``slot_id``, ``slot_hit`` (sent to the slot already holding its
-    agent's context) and ``skips`` to the FIFO response fields.
+    agent's context), ``skips`` and, with a budget, ``kv_estimate`` to the FIFO
+    response fields. ``stats`` counts erased and overwritten contexts.
     """
 
     def __init__(
         self, backend: LLMBackend, slots: int = 1,
         request_timeout_s: float | None = 60.0,
         hold_s: float = 2.0, max_skips: int = 3,
+        kv_budget: int | None = None,
+        evict: Callable[[int], Awaitable[Any]] | None = None,
     ) -> None:
         if type(slots) is not int or slots < 1:
             raise ValueError("slots must be a positive integer")
@@ -72,10 +88,16 @@ class SlotAffinityScheduler:
             raise ValueError("hold_s must be a non-negative finite number")
         if type(max_skips) is not int or max_skips < 1:
             raise ValueError("max_skips must be a positive integer")
+        if kv_budget is not None and (type(kv_budget) is not int or kv_budget < 1):
+            raise ValueError("kv_budget must be a positive integer or None")
         self.backend = backend
         self.request_timeout_s = request_timeout_s
         self.hold_s = float(hold_s)
         self.max_skips = max_skips
+        self.kv_budget = kv_budget
+        self._evict = evict
+        self._chars_per_token: float | None = None  # learned; None until a response
+        self.stats = {"evictions": 0, "overwrites": 0}
         self._slots = [_Slot(i) for i in range(slots)]
         self._waiting: list[_Waiting] = []
         self._pending: dict[str, _Pending] = {}
@@ -115,7 +137,7 @@ class SlotAffinityScheduler:
             _perf(), _utc_now(),
         )
         self._pending[parsed.request_id] = item
-        self._waiting.append(_Waiting(item))
+        self._waiting.append(_Waiting(item, chars=_text_chars(parsed)))
         self._idle.clear()
         self._dispatch()
         return await asyncio.shield(item.future)
@@ -141,17 +163,65 @@ class SlotAffinityScheduler:
             return None
         return min(candidates, key=lambda s: (s.owner is not None, s.last_used))
 
-    def _choose(self, free: list[_Slot], now: float) -> tuple[int, _Slot] | None:
+    def _estimate(self, entry: _Waiting) -> int:
+        """KV tokens the request will occupy: prompt estimate plus max_tokens."""
+        chars_per_token = self._chars_per_token or 3.0  # conservative before any response
+        max_tokens = entry.item.request.generation_settings.get("max_tokens") or 0
+        return math.ceil(entry.chars / chars_per_token) + int(max_tokens)
+
+    def _fits(
+        self, entry: _Waiting, slot: _Slot, now: float, allow_held: bool,
+    ) -> list[_Slot] | None:
+        """Idle slots to erase so the request fits the budget, or None if it can't."""
+        if self.kv_budget is None:
+            return []
+        excess = (
+            sum(s.tokens for s in self._slots) - slot.tokens
+            + self._estimate(entry) - self.kv_budget
+        )
+        if excess <= 0:
+            return []
+        # With nothing running, nothing will free memory, so held contexts may
+        # go too; a request too large even for an empty pool runs anyway.
+        idle_pool = not any(s.busy for s in self._slots)
+        evictable = sorted(
+            (s for s in self._slots
+             if s is not slot and not s.busy and s.tokens > 0 and self._evict is not None
+             and (allow_held or idle_pool or s.hold_until <= now)),
+            key=lambda s: (s.hold_until > now, s.last_used),
+        )
+        chosen = []
+        for s in evictable:
+            chosen.append(s)
+            excess -= s.tokens
+            if excess <= 0:
+                return chosen
+        return chosen if idle_pool else None
+
+    def _choose(self, free: list[_Slot], now: float) -> tuple[int, _Slot, list[_Slot]] | None:
         for i, entry in enumerate(self._waiting):
             if entry.skips >= self.max_skips:
                 slot = self._home(entry) or self._victim(free, now, allow_held=True)
-                return i, slot
+                evictions = self._fits(entry, slot, now, allow_held=True)
+                # At the limit, it goes next or nothing does.
+                return None if evictions is None else (i, slot, evictions)
+        homeless = []
         for i, entry in enumerate(self._waiting):
             home = self._home(entry)
-            if home is not None:
-                return i, home
-        slot = self._victim(free, now, allow_held=False)
-        return None if slot is None else (0, slot)
+            if home is None:
+                homeless.append(i)
+                continue
+            evictions = self._fits(entry, home, now, allow_held=False)
+            if evictions is not None:
+                return i, home, evictions
+        for i in homeless:
+            slot = self._victim(free, now, allow_held=False)
+            if slot is None:
+                return None
+            evictions = self._fits(self._waiting[i], slot, now, allow_held=False)
+            if evictions is not None:
+                return i, slot, evictions
+        return None
 
     def _dispatch(self) -> None:
         if self._aborting:
@@ -163,35 +233,45 @@ class SlotAffinityScheduler:
                 break
             choice = self._choose(free, now)
             if choice is None:
-                # Every free slot is held. Each hold skips the request next in
-                # line once; at the limit it takes a held slot.
+                # Nothing can go now. Each held free slot skips the request next
+                # in line once; at the limit it takes a held slot.
                 head = self._waiting[0]
                 rid = head.item.request.request_id
+                charged = False
                 for slot in free:
-                    if rid not in slot.charged:
+                    if slot.hold_until > now and rid not in slot.charged:
                         slot.charged.add(rid)
                         head.skips += 1
-                if head.skips < self.max_skips:
-                    break
-                continue
-            index, slot = choice
+                        charged = True
+                if charged and head.skips >= self.max_skips:
+                    continue
+                break
+            index, slot, evictions = choice
             entry = self._waiting.pop(index)
             for older in self._waiting[:index]:
                 older.skips += 1
-            self._launch(entry, slot)
+            self._launch(entry, slot, evictions)
 
-    def _launch(self, entry: _Waiting, slot: _Slot) -> None:
+    def _launch(self, entry: _Waiting, slot: _Slot, evictions: list[_Slot]) -> None:
         item = entry.item
         task_id = item.request.task_id
         hit = slot.owner == task_id
+        if not hit and slot.tokens > 0:
+            self.stats["overwrites"] += 1
         for other in self._slots:
             if other is not slot and other.owner == task_id:
                 other.owner = None  # stale copy; the agent's context moves to slot
+        for other in evictions:
+            other.owner, other.tokens = None, 0
+            self.stats["evictions"] += 1
+        estimate = self._estimate(entry)
         slot.busy, slot.owner, slot.hold_until = True, task_id, 0.0
+        slot.tokens = estimate
         item.worker_id = slot.index + 1
         item.dispatched_at, item.dispatched_utc = _perf(), _utc_now()
         self._running[slot.index] = asyncio.create_task(
-            self._run(entry, slot, hit), name=f"slot-{slot.index}",
+            self._run(entry, slot, hit, [s.index for s in evictions], estimate),
+            name=f"slot-{slot.index}",
         )
 
     def _release(self, slot: _Slot, hold: bool) -> None:
@@ -210,17 +290,25 @@ class SlotAffinityScheduler:
 
     # Execution
 
-    async def _run(self, entry: _Waiting, slot: _Slot, hit: bool) -> None:
+    async def _run(
+        self, entry: _Waiting, slot: _Slot, hit: bool, evict: list[int], estimate: int,
+    ) -> None:
         item = entry.item
         request = item.request.to_dict()
         request["generation_settings"]["id_slot"] = slot.index
         extra = {"slot_id": slot.index, "slot_hit": hit, "skips": entry.skips}
+        if self.kv_budget is not None:
+            extra["kv_estimate"] = estimate
         status: RequestStatus = "failed"
+        usage: dict[str, int] = {}
         try:
+            for index in evict:
+                await self._evict(index)
             async with asyncio.timeout(self.request_timeout_s):
                 result = await self.backend.generate(request)
             usage = _validate_result(result)
         except TimeoutError as exc:
+            status = "timeout"
             self._finish(item, "timeout", error=str(exc) or "Backend request timed out", extra=extra)
         except asyncio.CancelledError:
             if self._aborting:
@@ -236,6 +324,15 @@ class SlotAffinityScheduler:
                 result.get("backend_timings", {}), extra=extra,
             )
         finally:
+            if status == "success" and "prompt_tokens" in usage:
+                slot.tokens = usage["prompt_tokens"] + usage.get("completion_tokens", 0)
+                if usage["prompt_tokens"] > 0:
+                    observed = entry.chars / usage["prompt_tokens"]
+                    # Keep the smallest ratio seen so estimates err on the large side.
+                    self._chars_per_token = min(self._chars_per_token or observed, observed)
+            elif status == "failed":
+                slot.owner, slot.tokens = None, 0
+            # On timeout the server may still be working; keep the reservation.
             if not self._aborting:
                 # An agent whose step failed stops, so only hold after success.
                 self._release(slot, hold=status == "success")
@@ -290,3 +387,10 @@ class SlotAffinityScheduler:
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         await self.shutdown(graceful=exc_type is None)
+
+
+def _text_chars(request: InferenceRequest) -> int:
+    """Characters of prompt text, with a little extra per message for the chat template."""
+    if request.prompt is not None:
+        return len(request.prompt)
+    return sum(len(str(m.get("content") or "")) + 16 for m in request.messages or [])

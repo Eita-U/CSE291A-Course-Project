@@ -190,6 +190,35 @@ For a quick check without the trace file, add `--synthetic`: 8 generated agents
 with 8 steps each, whose contexts grow by about 1,000 words per step and share
 no prefix. Change the size with `--agents`, `--steps` and `--words-per-step`.
 
+### Shared KV pool (`--kv-unified`)
+
+By default each slot reserves `CTX_SIZE / PARALLEL` tokens up front. With
+`--kv-unified`, slots share one pool and use only what their context needs, so
+more agents' contexts fit in the same memory. When that pool fills, llama.cpp
+erases idle slots in slot order and, if that is not enough, fails every running
+request. `--kv-budget N` makes the affinity scheduler keep the pool within `N`
+tokens: it estimates each request's size, erases the least recently used idle
+contexts to make room, and lets smaller requests go first within the skip limit.
+
+Start the server with the extra flags. `--no-cache-idle-slots` keeps idle
+contexts on the GPU, and erasing a slot requires `--slot-save-path`:
+
+```bash
+CTX_SIZE=131072 PARALLEL=8 \
+EXTRA_ARGS="--kv-unified --no-cache-idle-slots --slot-save-path /tmp/llama-slots" \
+bash inference_setup/start_server.sh
+```
+
+Then run, for example, a budget about 90% of the pool:
+
+```bash
+python -m examples.run_scheduler_trace --scheduler affinity --slots 8 --kv-budget 120000 \
+    --synthetic --words-per-step 2000
+```
+
+The summary adds `failed_requests`, `peak_kv_usage_ratio`, `erased_contexts`
+and, per request, `kv_estimate` (the scheduler's size estimate).
+
 ## Scheduler interface
 
 ```python

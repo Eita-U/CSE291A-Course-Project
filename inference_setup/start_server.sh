@@ -27,6 +27,7 @@ echo "Model: $MODEL"
 echo "Context size: ${CTX_SIZE:-4096}"
 echo "Parallel slots: ${PARALLEL:-2}"
 echo "GPU layers: ${GPU_LAYERS:-99}"
+echo "Extra args: ${EXTRA_ARGS:-none}"
 
 "$BINARY" \
     -m "$MODEL" \
@@ -38,5 +39,6 @@ echo "GPU layers: ${GPU_LAYERS:-99}"
     --metrics \
     --slots \
     --jinja \
+    ${EXTRA_ARGS:-} \
     2>&1 | tee -a "$PROJECT_ROOT/logs/llama-server.log"
 
