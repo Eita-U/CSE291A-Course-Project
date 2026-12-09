@@ -97,7 +97,7 @@ medians from healthy trials; oversize rejects stay in the failure counts).
 
 ## Adaptive concurrency
 
-One shared 8192-token pool (`KV_UNIFIED=1`). The original binary is the fixed baseline. The adaptive binary keeps `--parallel` as a ceiling and starts at concurrency 1; restart it before every workload. Client commands run from this repository. `PARALLEL` is 1, 2, or 4, and `--fifo` / `--max-limit` match it.
+One shared 8192-token pool (`KV_UNIFIED=1`). The original binary is the fixed baseline. The adaptive binary keeps `--parallel` as a ceiling and starts at concurrency 1. It opens another slot only when a waiting request fits beside the cells already reserved, and it halves the live count after the server has been idle, with nothing waiting, for two seconds. Closing a slot does not free GPU memory. Restart the adaptive server before every workload. Client commands run from this repository. `PARALLEL` is 1, 2, or 4, and `--fifo` / `--max-limit` match it. The write-up is `results/phase2-final/fit_gated_adaptive_concurrency.md`.
 
 Open the tunnel from your machine. The GPU account is `ubuntu`; use your own key and the current host address.
 
@@ -121,7 +121,7 @@ LLAMA_SERVER_BIN=/mnt/pa3/llama.cpp-adaptive/build/bin/llama-server \
   bash inference_setup/start_server.sh
 ```
 
-`--scenarios` is `dev_saturated` (36×256 tokens at 1.2/s; seed 0 selects the baseline), `quiet`, `burst`, `agent_mix`, or `shared_mix`. Add `--expect-adaptive` only for the adaptive binary. Each run writes `comparison.json` and `summary.csv`.
+`--scenarios` is `dev_saturated` (36×256 tokens at 1.2/s; seed 0 selects the baseline), `quiet`, `burst`, `agent_mix`, `shared_mix`, `overlap_mix`, `scale_down`, or `quality`. Add `--expect-adaptive` only for the adaptive binary. Each run writes `comparison.json` and `summary.csv`.
 
 ```bash
 python3 -m examples.run_adaptive_benchmark \
@@ -142,11 +142,14 @@ python3 -m examples.run_adaptive_benchmark \
   --out results/phase2-shared-kv/adaptive-shared-seed0
 ```
 
-The sweep restarts the server per case and skips any directory that already has `comparison.json`. It already uses the two binaries above. Set only your SSH host and local key.
+Each sweep restarts the server per case and skips a directory that already has `comparison.json`. Set only your SSH host and local key. The shared-KV sweep covers the fixed baselines. `scripts/run_phase2_final.sh` runs the current adaptive binary: `scale` writes `results/phase2-scale-down/`, and `quality` writes `results/phase2-quality/`.
 
 ```bash
 SSH_HOST=ubuntu@<gpu-host> SSH_KEY=/path/to/private_key \
   bash scripts/run_phase2_shared_kv.sh
+
+SSH_HOST=ubuntu@<gpu-host> SSH_KEY=/path/to/private_key \
+  bash scripts/run_phase2_final.sh scale
 ```
 
 ## Ready-step priority and controlled release
@@ -254,6 +257,35 @@ its summary. Use `--hold-s 0` to test affinity without holding.
 For a quick check without the trace file, add `--synthetic`: 8 generated agents
 with 8 steps each, whose contexts grow by about 1,000 words per step and share
 no prefix. Change the size with `--agents`, `--steps` and `--words-per-step`.
+
+### Shared KV pool (`--kv-unified`)
+
+By default each slot reserves `CTX_SIZE / PARALLEL` tokens up front. With
+`--kv-unified`, slots share one pool and use only what their context needs, so
+more agents' contexts fit in the same memory. When that pool fills, llama.cpp
+erases idle slots in slot order and, if that is not enough, fails every running
+request. `--kv-budget N` makes the affinity scheduler keep the pool within `N`
+tokens: it estimates each request's size, erases the least recently used idle
+contexts to make room, and lets smaller requests go first within the skip limit.
+
+Start the server with the extra flags. `--no-cache-idle-slots` keeps idle
+contexts on the GPU, and erasing a slot requires `--slot-save-path`:
+
+```bash
+CTX_SIZE=131072 PARALLEL=8 \
+EXTRA_ARGS="--kv-unified --no-cache-idle-slots --slot-save-path /tmp/llama-slots" \
+bash inference_setup/start_server.sh
+```
+
+Then run, for example, a budget about 90% of the pool:
+
+```bash
+python -m examples.run_scheduler_trace --scheduler affinity --slots 8 --kv-budget 120000 \
+    --synthetic --words-per-step 2000
+```
+
+The summary adds `failed_requests`, `peak_kv_usage_ratio`, `erased_contexts`
+and, per request, `kv_estimate` (the scheduler's size estimate).
 
 ## Scheduler interface
 

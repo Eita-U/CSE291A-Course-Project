@@ -11,6 +11,11 @@ the scheduler config and /metrics counters from before and after the run.
 
 --synthetic replays small generated sessions instead (no trace file needed),
 for a quick check in minutes rather than an hour.
+
+--kv-budget N (affinity only) admits requests only while the server's shared KV
+pool stays within N tokens, erasing idle contexts to make room. Start the server
+with EXTRA_ARGS="--kv-unified --no-cache-idle-slots --slot-save-path <dir>";
+erasing needs --slot-save-path.
 """
 
 import argparse
@@ -42,6 +47,8 @@ def parse_args() -> argparse.Namespace:
                         help="Affinity: seconds to hold a slot for its agent's next step")
     parser.add_argument("--max-skips", type=int, default=10,
                         help="Affinity: skips before a request takes the next free slot")
+    parser.add_argument("--kv-budget", type=int,
+                        help="Affinity: KV tokens to keep the shared pool within (needs --kv-unified)")
     parser.add_argument("--server", default="http://127.0.0.1:8080")
     parser.add_argument("--trace", default="data/processed/trace_32k.parquet")
     parser.add_argument("--tasks-from", default=PHASE1_TASKS,
@@ -69,6 +76,20 @@ def read_server_metrics(server: str) -> dict[str, float]:
     return values
 
 
+async def sample_kv(server: str, samples: list[float], interval_s: float = 0.5) -> None:
+    """Record kv_cache_usage_ratio from /metrics until cancelled."""
+    async with httpx.AsyncClient(timeout=5) as client:
+        while True:
+            try:
+                text = (await client.get(f"{server}/metrics")).text
+                for line in text.splitlines():
+                    if line.startswith("llamacpp:kv_cache_usage_ratio "):
+                        samples.append(float(line.split()[1]))
+            except httpx.HTTPError:
+                pass
+            await asyncio.sleep(interval_s)
+
+
 def check_server_slots(server: str, slots: int) -> None:
     response = httpx.get(f"{server}/slots", timeout=10)
     response.raise_for_status()
@@ -77,7 +98,7 @@ def check_server_slots(server: str, slots: int) -> None:
         raise SystemExit(f"--slots {slots} does not match the server's {n_server} slots (PARALLEL)")
 
 
-def summarize(results: dict, metrics_before: dict, metrics_after: dict) -> dict:
+def summarize(results: dict, metrics_before: dict, metrics_after: dict, kv_samples: list[float]) -> dict:
     requests = [r for task in results["tasks"].values() for r in task["requests"]]
     tasks_ok = sum(task["status"] == "success" for task in results["tasks"].values())
     queue_ms = sorted(r["timing_metadata"]["queue_time_ms"] for r in requests)
@@ -96,10 +117,19 @@ def summarize(results: dict, metrics_before: dict, metrics_after: dict) -> dict:
         "prompt_tokens_computed": computed,
         "cache_reuse_rate": cached / (cached + computed) if cached + computed else 0.0,
         "prompt_cache_ram_restores": delta("prompt_cache_loads_total"),
+        "failed_requests": sum(r["status"] == "failed" for r in requests),
+        "timed_out_requests": sum(r["status"] == "timeout" for r in requests),
+        "peak_kv_usage_ratio": max(kv_samples, default=0.0),
+        "mean_kv_usage_ratio": sum(kv_samples) / len(kv_samples) if kv_samples else 0.0,
     }
+    errors = sorted({r["error"] for r in requests if r.get("error")})
+    if errors:
+        summary["errors"] = errors[:5]
     if requests and "slot_hit" in requests[0]:
         summary["slot_hit_rate"] = sum(r["slot_hit"] for r in requests) / len(requests)
         summary["max_skips"] = max(r["skips"] for r in requests)
+    if "scheduler_stats" in results:
+        summary.update(results["scheduler_stats"])
     return summary
 
 
@@ -119,24 +149,44 @@ async def main() -> None:
             raise SystemExit(f"{len(missing)} sessions from {args.tasks_from} are not in {args.trace}")
         tasks = {t: tasks[t] for t in task_ids}
 
+    if args.kv_budget is not None and args.scheduler != "affinity":
+        raise SystemExit("--kv-budget needs --scheduler affinity")
     if args.scheduler == "affinity":
         check_server_slots(server, args.slots)
     metrics_before = read_server_metrics(server)
+    pool = metrics_before.get("kv_cache_tokens_max")
+    if args.kv_budget is not None and pool and args.kv_budget > pool:
+        raise SystemExit(f"--kv-budget {args.kv_budget} exceeds the server's KV pool ({int(pool)} tokens)")
 
-    async with QwenHTTPBackend(f"{server}/v1/chat/completions", api_style="openai", timeout_s=args.timeout) as backend:
+    erase_errors: list[str] = []
+    kv_samples: list[float] = []
+    async with httpx.AsyncClient(timeout=30) as admin, QwenHTTPBackend(
+        f"{server}/v1/chat/completions", api_style="openai", timeout_s=args.timeout,
+    ) as backend:
+        async def evict(index: int) -> None:
+            try:
+                (await admin.post(f"{server}/slots/{index}", params={"action": "erase"})).raise_for_status()
+            except httpx.HTTPError as exc:
+                erase_errors.append(f"slot {index}: {type(exc).__name__}: {exc}")
+
         if args.scheduler == "fifo":
             scheduler = FIFOScheduler(backend, concurrency=args.slots, request_timeout_s=args.timeout)
         else:
             scheduler = SlotAffinityScheduler(
                 backend, slots=args.slots, request_timeout_s=args.timeout,
                 hold_s=args.hold_s, max_skips=args.max_skips,
+                kv_budget=args.kv_budget, evict=evict if args.kv_budget else None,
             )
-        async with scheduler:
-            start_utc = datetime.now(timezone.utc).isoformat()
-            started = time.perf_counter()
-            task_results = await replay_trace(scheduler, tasks, cache_prompt, args.pre_gap_scale)
-            duration_ms = (time.perf_counter() - started) * 1000
-            finish_utc = datetime.now(timezone.utc).isoformat()
+        sampler = asyncio.create_task(sample_kv(server, kv_samples))
+        try:
+            async with scheduler:
+                start_utc = datetime.now(timezone.utc).isoformat()
+                started = time.perf_counter()
+                task_results = await replay_trace(scheduler, tasks, cache_prompt, args.pre_gap_scale)
+                duration_ms = (time.perf_counter() - started) * 1000
+                finish_utc = datetime.now(timezone.utc).isoformat()
+        finally:
+            sampler.cancel()
 
     metrics_after = read_server_metrics(server)
     config = {
@@ -150,7 +200,7 @@ async def main() -> None:
     else:
         config.update(workload="trace", trace=args.trace, tasks_from=args.tasks_from)
     if args.scheduler == "affinity":
-        config.update(hold_s=args.hold_s, max_skips=args.max_skips)
+        config.update(hold_s=args.hold_s, max_skips=args.max_skips, kv_budget=args.kv_budget)
     results = {
         "config": config,
         "timing_metadata": {
@@ -161,12 +211,21 @@ async def main() -> None:
         "server_metrics": {"before": metrics_before, "after": metrics_after},
         "tasks": task_results,
     }
-    results["summary"] = summarize(results, metrics_before, metrics_after)
+    if args.scheduler == "affinity":
+        results["scheduler_stats"] = {
+            "erased_contexts": scheduler.stats["evictions"],
+            "overwritten_contexts": scheduler.stats["overwrites"],
+            "erase_errors": len(erase_errors),
+        }
+        if erase_errors:
+            results["erase_errors"] = erase_errors
+    results["summary"] = summarize(results, metrics_before, metrics_after, kv_samples)
 
     run_id = args.run_id or (
         ("synthetic-" if args.synthetic else "")
         + f"{args.scheduler}-slots-{args.slots}"
         + (f"-hold-{args.hold_s}-skips-{args.max_skips}" if args.scheduler == "affinity" else "")
+        + (f"-budget-{args.kv_budget}" if args.kv_budget else "")
     )
     output = Path(f"measurement/results/phase2/{run_id}/results.json")
     output.parent.mkdir(parents=True, exist_ok=True)

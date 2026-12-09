@@ -181,9 +181,139 @@ class SlotAffinityTests(unittest.IsolatedAsyncioTestCase):
 
     def test_validation(self):
         for kwargs in ({"slots": 0}, {"slots": 1.5}, {"hold_s": -1}, {"hold_s": float("inf")},
-                       {"max_skips": 0}, {"request_timeout_s": 0}):
+                       {"max_skips": 0}, {"request_timeout_s": 0}, {"kv_budget": 0}, {"kv_budget": 1.5}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 SlotAffinityScheduler(object(), **kwargs)
+
+
+
+def sized(agent, step, chars):
+    value = request(agent, step)
+    value["prompt"] = "x" * chars
+    value["generation_settings"] = {"max_tokens": 0}
+    return value
+
+
+class TokenBackend(SlotBackend):
+    """Reports 3 characters per prompt token, the scheduler's starting guess."""
+
+    async def generate(self, value):
+        result = await super().generate(value)
+        result["token_usage"] = {"prompt_tokens": len(value["prompt"]) // 3, "completion_tokens": 0}
+        return result
+
+
+class KVBudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def make(self, backend, **kwargs):
+        self.erased = []
+
+        async def evict(index):
+            self.erased.append(index)
+
+        scheduler = SlotAffinityScheduler(backend, evict=evict, **kwargs)
+        self.addAsyncCleanup(scheduler.shutdown, graceful=False)
+        return scheduler
+
+    async def test_waits_for_room_then_erases_idle_context(self):
+        backend = TokenBackend()
+        scheduler = await self.make(backend, slots=2, hold_s=0, kv_budget=100)
+        a = asyncio.create_task(scheduler.submit(sized("A", 1, 150)))   # 50 tokens
+        await eventually(lambda: backend.started)
+        b = asyncio.create_task(scheduler.submit(sized("B", 1, 210)))   # 70 tokens
+        await asyncio.sleep(0.01)
+        self.assertEqual(backend.started_ids(), ["A-1"])  # 50 + 70 > 100
+        backend.release("A-1")
+        await a
+        # A's idle 50 tokens must go for B to fit.
+        await eventually(lambda: "B-1" in backend.started_ids())
+        a_slot = dict(backend.started)["A-1"]
+        self.assertEqual(self.erased, [a_slot])
+        backend.release("B-1")
+        self.assertEqual((await b)["kv_estimate"], 70)
+        self.assertEqual(scheduler.stats["evictions"], 1)
+
+    async def test_small_request_bypasses_large_one(self):
+        backend = TokenBackend()
+        scheduler = await self.make(backend, slots=3, hold_s=0, kv_budget=100)
+        a = asyncio.create_task(scheduler.submit(sized("A", 1, 180)))   # 60
+        await eventually(lambda: backend.started)
+        b = asyncio.create_task(scheduler.submit(sized("B", 1, 180)))   # 60: no room
+        c = asyncio.create_task(scheduler.submit(sized("C", 1, 90)))    # 30: fits
+        await eventually(lambda: "C-1" in backend.started_ids())
+        self.assertNotIn("B-1", backend.started_ids())
+        for rid in ("A-1", "C-1", "B-1"):
+            backend.release(rid)
+        results = await asyncio.gather(a, b, c)
+        self.assertEqual(results[1]["skips"], 1)
+
+    async def test_request_at_skip_limit_blocks_the_queue(self):
+        backend = TokenBackend()
+        scheduler = await self.make(backend, slots=3, hold_s=0, kv_budget=100, max_skips=1)
+        a = asyncio.create_task(scheduler.submit(sized("A", 1, 180)))   # 60
+        await eventually(lambda: backend.started)
+        b = asyncio.create_task(scheduler.submit(sized("B", 1, 180)))   # 60
+        c = asyncio.create_task(scheduler.submit(sized("C", 1, 60)))    # 20: bypasses B once
+        await eventually(lambda: "C-1" in backend.started_ids())
+        d = asyncio.create_task(scheduler.submit(sized("D", 1, 30)))    # 10 would fit...
+        await asyncio.sleep(0.01)
+        self.assertNotIn("D-1", backend.started_ids())  # ...but B is at the limit
+        backend.release("A-1")
+        await a
+        await eventually(lambda: "B-1" in backend.started_ids())
+        for rid in ("B-1", "C-1", "D-1"):
+            backend.release(rid)
+        await asyncio.gather(b, c, d)
+        order = backend.started_ids()
+        self.assertLess(order.index("B-1"), order.index("D-1"))
+
+    async def test_held_context_kept_while_others_run(self):
+        backend = TokenBackend()
+        scheduler = await self.make(backend, slots=3, hold_s=10, kv_budget=100, max_skips=10)
+        await asyncio.gather(
+            scheduler.submit(sized("A", 1, 150)),                       # 50, then held
+            self._finish_when_started(backend, "A-1"),
+        )
+        c = asyncio.create_task(scheduler.submit(sized("C", 1, 120)))   # 40, keeps running
+        await eventually(lambda: "C-1" in backend.started_ids())
+        b = asyncio.create_task(scheduler.submit(sized("B", 1, 90)))    # 30: needs A's room
+        await asyncio.sleep(0.01)
+        self.assertNotIn("B-1", backend.started_ids())
+        self.assertEqual(self.erased, [])
+        # Once nothing runs, the held context may go.
+        backend.release("C-1")
+        await c
+        await eventually(lambda: "B-1" in backend.started_ids())
+        self.assertEqual(len(self.erased), 1)
+        backend.release("B-1")
+        await b
+
+    async def _finish_when_started(self, backend, rid):
+        await eventually(lambda: rid in backend.started_ids())
+        backend.release(rid)
+
+    async def test_learns_characters_per_token(self):
+        class FourCharsPerToken(SlotBackend):
+            async def generate(self, value):
+                result = await super().generate(value)
+                result["token_usage"] = {"prompt_tokens": len(value["prompt"]) // 4}
+                return result
+
+        backend = FourCharsPerToken()
+        scheduler = await self.make(backend, slots=1, hold_s=0, kv_budget=10_000)
+        first = asyncio.gather(scheduler.submit(sized("A", 1, 400)), self._finish_when_started(backend, "A-1"))
+        self.assertEqual((await first)[0]["kv_estimate"], 134)  # 400 / 3 before any response
+        second = asyncio.gather(scheduler.submit(sized("A", 2, 400)), self._finish_when_started(backend, "A-2"))
+        self.assertEqual((await second)[0]["kv_estimate"], 100)  # 400 / 4 learned
+
+    async def test_without_budget_nothing_is_erased(self):
+        backend = TokenBackend()
+        scheduler = await self.make(backend, slots=1, hold_s=0)
+        for step in (1, 2):
+            await asyncio.gather(
+                scheduler.submit(sized(f"agent{step}", 1, 30_000)),
+                self._finish_when_started(backend, f"agent{step}-1"),
+            )
+        self.assertEqual(self.erased, [])
 
 
 if __name__ == "__main__":
