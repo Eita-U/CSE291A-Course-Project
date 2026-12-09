@@ -1,8 +1,8 @@
 # Slot Affinity and KV Budget: Code Changes
 
-2026-12-08 · Isabella Tang · Branch `isa/kv`, based on `phase1-main` (`0b00bc3`) · Results: [phase2_slot_affinity_kv_budget_report.md](phase2_slot_affinity_kv_budget_report.md)
+2026-12-08 · Isabella Tang · Branch `isa/kv`, based on `phase1-main` (`0b00bc3`), with `phase2-main` merged in (PR #15) · Results: [phase2_slot_affinity_kv_budget_report.md](phase2_slot_affinity_kv_budget_report.md)
 
-This lists every change made for the two improvements and how to merge them with other Phase 2 work. Both improvements live in one new scheduler class, `SlotAffinityScheduler`. The KV budget is an optional setting of that class, off by default.
+This lists every change made for the two improvements and how they fit with the other Phase 2 work. Both improvements live in one new scheduler class, `SlotAffinityScheduler`. The KV budget is an optional setting of that class, off by default.
 
 ## Files
 
@@ -99,13 +99,14 @@ It writes `measurement/results/phase2/<run_id>/results.json` in the Phase 1 form
 
 ## Merging with `phase2-main`
 
-Three files changed on both branches. None of the conflicts are in scheduling logic.
+**Already done.** `phase2-main` (through PR #14, `8173599`) is merged into `isa/kv`, so PR #15 merges into `phase2-main` with no conflicts. Two files had conflicts, neither in scheduling logic, and both were resolved by keeping both sides:
 
-| File | How to resolve |
+| File | Resolution |
 | --- | --- |
-| `scheduler/__init__.py` | Keep `phase2-main`'s version and add `from .slot_affinity import SlotAffinityScheduler` plus `"SlotAffinityScheduler"` in `__all__` |
-| `inference_setup/start_server.sh` | Keep `phase2-main`'s `KV_UNIFIED` block and also add `${EXTRA_ARGS:-}` to the command. Then `KV_UNIFIED=1 EXTRA_ARGS="--no-cache-idle-slots --slot-save-path <dir>"` is the same as the flags above |
-| `README.md` | Keep both sides' new sections |
+| `scheduler/__init__.py` | `phase2-main`'s version (ready-step and metrics exports) plus `SlotAffinityScheduler` |
+| `inference_setup/start_server.sh` | `phase2-main`'s `KV_UNIFIED` block plus `${EXTRA_ARGS:-}`. `KV_UNIFIED=1 EXTRA_ARGS="--no-cache-idle-slots --slot-save-path <dir>"` gives the same flags as the requirements above |
+
+`README.md` merged without conflicts and keeps both sides' sections. If `phase2-main` changes again before PR #15 is merged, merge it into `isa/kv` again and rerun the tests.
 
 Other notes:
 
@@ -115,10 +116,10 @@ Other notes:
 
 ## Testing
 
-All of these need only the standard library:
+These need only the standard library:
 
 ```bash
 python3 -m unittest tests.test_slot_affinity tests.test_synthetic_sessions tests.test_fifo
 ```
 
-The full suite (`python3 -m unittest discover`) also needs `httpx`, for the backend tests.
+The full suite (`python3 -m unittest discover -s tests`) also needs `httpx`, for the backend tests. On the merged branch all 102 tests pass, including the ready-step, prefix-aware and FIFO tests.
