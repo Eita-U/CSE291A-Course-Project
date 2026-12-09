@@ -31,6 +31,11 @@ from workload.adaptive_benchmark import (
     server_burst_jobs,
     server_cap_jobs,
     server_eval_open_jobs,
+    overlap_mix_schedule,
+    quality_schedule,
+    quality_tasks,
+    scale_down_scenario,
+    score_quality_response,
     shared_mix_scenario,
     server_scenarios,
     steady_after_settle,
@@ -399,6 +404,66 @@ class ServerEvalScheduleTest(unittest.TestCase):
         one = wide.job.prompt_tokens * 1.56 + wide.job.max_tokens
         self.assertLess(one, 8192)
         self.assertGreater(2 * one, 8192)
+
+    def test_overlap_mix_puts_fitting_shorts_beside_one_wide_prompt(self):
+        schedule = overlap_mix_schedule(0, "overlap")
+        kinds = [item["request_id"].split("-")[1] for _clock, item in schedule]
+        self.assertEqual(kinds[0], "resident")
+        self.assertEqual(kinds.count("extra"), 1)
+        self.assertEqual(kinds.count("short"), 8)
+        clocks = [clock for clock, _item in schedule]
+        self.assertEqual(clocks[0], 0.0)
+        self.assertEqual(kinds[1], "short")
+        self.assertLess(clocks[1], clocks[kinds.index("extra")])
+        resident = schedule[0][1]["generation_settings"]["max_tokens"]
+        short = schedule[1][1]["generation_settings"]["max_tokens"]
+        extra_item = next(item for _clock, item in schedule if item["request_id"].startswith("overlap-extra"))
+        extra = extra_item["generation_settings"]["max_tokens"]
+        self.assertTrue(schedule[0][1]["generation_settings"]["ignore_eos"])
+        self.assertEqual(resident, 512)
+        self.assertEqual(extra, 64)
+        self.assertEqual(short, 32)
+        wide = 3000 * 1.56
+        self.assertGreater(wide + resident + wide + extra, 8192)
+        self.assertLess(wide + resident + 64 * 1.56 + short, 8192)
+
+    def test_scale_down_leaves_a_silent_gap_before_the_slow_phase(self):
+        scenario = scale_down_scenario(False)
+        burst, quiet = scenario.phases
+        self.assertEqual(burst.n_requests, 20)
+        self.assertEqual(burst.job.max_tokens, 256)
+        self.assertGreater(burst.arrival_rate_rps, 1.0)
+        self.assertEqual(quiet.lead_s, 8.0)
+        self.assertEqual(quiet.job.max_tokens, 32)
+        self.assertLess(quiet.arrival_rate_rps, 0.5)
+        schedule = build_phase_schedule(scenario, quiet, 0, "scale", 20)
+        self.assertEqual(schedule[0][0], 8.0)
+        self.assertGreater(schedule[1][0], 8.0)
+
+    def test_quality_tasks_have_distinct_validators(self):
+        tasks = quality_tasks()
+        self.assertGreaterEqual(len(tasks), 10)
+        self.assertEqual(len({item["id"] for item in tasks}), len(tasks))
+        schedule = quality_schedule()
+        self.assertEqual(len(schedule), len(tasks))
+        self.assertEqual(
+            [item["prompt"] for _clock, item in schedule],
+            [item["prompt"] for item in tasks],
+        )
+        prompts = [item["prompt"] for item in tasks]
+        self.assertEqual(prompts, quality_schedule() and [item["prompt"] for _c, item in quality_schedule()])
+        self.assertTrue(score_quality_response(tasks[0], "75")["correct"])
+        self.assertFalse(score_quality_response(tasks[0], "The total is 74")["correct"])
+        self.assertTrue(score_quality_response(tasks[0], "48 + 27 = 75")["correct"])
+        by_id = {item["id"]: item for item in tasks}
+        self.assertTrue(score_quality_response(by_id["sort-integers"], "2, 2, 5, 9")["correct"])
+        self.assertFalse(score_quality_response(by_id["sort-integers"], "9, 2, 5, 2")["correct"])
+        self.assertTrue(score_quality_response(by_id["alpha-colors"], "blue, green, red")["correct"])
+        self.assertTrue(score_quality_response(by_id["json-sum"], '{"sum": 42}')["correct"])
+        self.assertFalse(score_quality_response(by_id["json-sum"], '{"sum": 41}')["correct"])
+        self.assertTrue(score_quality_response(by_id["compare-15-20"], "no")["correct"])
+        self.assertFalse(score_quality_response(by_id["compare-15-20"], "yes")["correct"])
+        self.assertTrue(score_quality_response(by_id["invoice"], "Invoice INV-4419.")["correct"])
 
     def test_output_check_counts_early_stops(self):
         results = [

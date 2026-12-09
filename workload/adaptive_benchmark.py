@@ -12,6 +12,7 @@ import datetime as dt
 import json
 import math
 import random
+import re
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -46,6 +47,9 @@ class ArrivalPhase:
     n_requests: int
     job: JobClass
     purpose: str
+    # Seconds of silence before the first arrival. The clock still starts at
+    # the beginning of that silence, so the server can observe an idle gap.
+    lead_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -552,7 +556,16 @@ _EVAL_BURST_REQUESTS = 96
 _EVAL_AGENT_TASKS = 16
 _EVAL_AGENT_RATE = 0.6
 _EVAL_TOOL_DELAY_S = 1.0
-_EVAL_NAMES = ("dev_saturated", "quiet", "burst", "agent_mix", "shared_mix")
+_EVAL_NAMES = (
+    "dev_saturated",
+    "quiet",
+    "burst",
+    "agent_mix",
+    "shared_mix",
+    "overlap_mix",
+    "scale_down",
+    "quality",
+)
 # Default eval list stays the fixed-split comparison. shared_mix is opt-in.
 _EVAL_DEFAULT = ("dev_saturated", "quiet", "burst", "agent_mix")
 # One wide prompt is about 4700 tokens (3000 filler words at ~1.56 tokens/word)
@@ -612,6 +625,471 @@ def shared_mix_scenario(quick: bool = False) -> Scenario:
         note="Requires --kv-unified and CTX_SIZE=8192. The next phase waits until this one drains.",
         phases=phases,
     )
+
+
+def scale_down_scenario(quick: bool = False) -> Scenario:
+    """A sustained 256-token burst, then a gap, then a slow 32-token arrival.
+
+    The burst is fast enough to keep several slots busy after the controller
+    has had time to reach the ceiling. The quiet phase begins with several
+    seconds of no arrivals so a decrease rule can observe the idle server
+    before the next request shows up.
+    """
+    n = (lambda full, short: short if quick else full)
+    shape = PressureModel(
+        slots=LIVE_PARALLEL,
+        capacity_tokens=LIVE_CTX_SIZE,
+        base_delay_s=0.001,
+        per_prompt_token_s=0.0,
+        per_completion_token_s=0.0,
+        kv_penalty_start=0.70,
+        kv_penalty_gain=0.0,
+    )
+    burst = _job("burst", 1.0, _LIVE_SHORT_WORDS, _LIVE_SATURATED_TOKENS)
+    quiet = _job("quiet", 1.0, _LIVE_SHORT_WORDS, _LIVE_DECODE_TOKENS)
+    lead_s = 2.0 if quick else 8.0
+    phases = (
+        ArrivalPhase(
+            "burst",
+            1.6,
+            n(20, 6),
+            burst,
+            "256-token arrivals faster than one slot, held long enough to reach four slots.",
+        ),
+        ArrivalPhase(
+            "quiet",
+            0.30,
+            n(10, 3),
+            quiet,
+            "32-token arrivals at 0.3/s after an idle gap.",
+            lead_s,
+        ),
+    )
+    return Scenario(
+        name="scale_down",
+        description="Sustained burst, then an idle gap, then a slow arrival.",
+        expected_benefit="comparison",
+        arrival_rate_rps=1.6,
+        n_requests=sum(phase.n_requests for phase in phases),
+        classes=(burst, quiet),
+        model=shape,
+        seed=101,
+        note="The quiet phase lead is silence, not a request. Same trace for every policy.",
+        phases=phases,
+    )
+
+
+_QUALITY_TASKS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "add-48-27",
+        "prompt": "Add 48 and 27. Reply with only the integer.",
+        "max_tokens": 16,
+        "kind": "integer",
+        "value": 75,
+    },
+    {
+        "id": "sub-90-17",
+        "prompt": "Subtract 17 from 90. Reply with only the integer.",
+        "max_tokens": 16,
+        "kind": "integer",
+        "value": 73,
+    },
+    {
+        "id": "mul-13-6",
+        "prompt": "Multiply 13 by 6. Reply with only the integer.",
+        "max_tokens": 16,
+        "kind": "integer",
+        "value": 78,
+    },
+    {
+        "id": "longer-word",
+        "prompt": (
+            "Which word has more letters, calendar or cup? "
+            "Reply with only that word."
+        ),
+        "max_tokens": 16,
+        "kind": "choice",
+        "value": "calendar",
+        "other": "cup",
+    },
+    {
+        "id": "older-person",
+        "prompt": (
+            "Sam is 34 years old and Lee is 19. Who is older? "
+            "Reply with only the name."
+        ),
+        "max_tokens": 16,
+        "kind": "choice",
+        "value": "sam",
+        "other": "lee",
+    },
+    {
+        "id": "compare-15-20",
+        "prompt": "Is 15 greater than 20? Reply with only yes or no.",
+        "max_tokens": 8,
+        "kind": "choice",
+        "value": "no",
+        "other": "yes",
+    },
+    {
+        "id": "invoice",
+        "prompt": (
+            "The shipment note says the invoice number is INV-4419 and the dock is B. "
+            "Reply with only the invoice number."
+        ),
+        "max_tokens": 16,
+        "kind": "contains",
+        "value": "INV-4419",
+    },
+    {
+        "id": "word-count",
+        "prompt": (
+            "How many words are in this sentence: red blue red green? "
+            "Reply with only the integer."
+        ),
+        "max_tokens": 8,
+        "kind": "integer",
+        "value": 4,
+    },
+    {
+        "id": "sort-integers",
+        "prompt": (
+            "Sort these integers into ascending order: 9, 2, 5, 2. "
+            "Reply with the four numbers separated by commas and nothing else."
+        ),
+        "max_tokens": 24,
+        "kind": "integers",
+        "value": (2, 2, 5, 9),
+    },
+    {
+        "id": "alpha-colors",
+        "prompt": (
+            "Put these words in alphabetical order: red, green, blue. "
+            "Reply with the three words separated by commas and nothing else."
+        ),
+        "max_tokens": 24,
+        "kind": "words",
+        "value": ("blue", "green", "red"),
+    },
+    {
+        "id": "json-person",
+        "prompt": (
+            "Extract the fields from this sentence: Priya Shah lives in Oslo. "
+            'Reply with only a JSON object {"name": "...", "city": "..."}.'
+        ),
+        "max_tokens": 48,
+        "kind": "json",
+        "value": {"name": "priya shah", "city": "oslo"},
+    },
+    {
+        "id": "json-sum",
+        "prompt": (
+            "Compute 19 + 23. "
+            'Reply with only a JSON object {"sum": N} where N is the integer sum.'
+        ),
+        "max_tokens": 32,
+        "kind": "json",
+        "value": {"sum": 42},
+    },
+)
+
+
+def quality_tasks() -> tuple[dict[str, Any], ...]:
+    return _QUALITY_TASKS
+
+
+def _quality_integers(text: str) -> list[int]:
+    return [int(match) for match in re.findall(r"-?\d+", text)]
+
+
+def _quality_words(text: str) -> list[str]:
+    return re.findall(r"[A-Za-z]+", text.lower())
+
+
+def score_quality_response(task: Mapping[str, Any], text: str) -> dict[str, Any]:
+    """Score one completion against its validator. HTTP success is not a score."""
+    raw = text or ""
+    kind = str(task["kind"])
+    expected = task["value"]
+    correct = False
+    detail = "unrecognized"
+    if not raw.strip():
+        detail = "empty"
+    elif kind == "integer":
+        found = _quality_integers(raw)
+        correct = bool(found) and found[-1] == int(expected)
+        detail = f"integers={found}"
+    elif kind == "integers":
+        found = _quality_integers(raw)
+        correct = tuple(found) == tuple(expected)
+        detail = f"integers={found}"
+    elif kind == "words":
+        found = _quality_words(raw)
+        correct = tuple(found) == tuple(expected)
+        detail = f"words={found}"
+    elif kind == "choice":
+        words = _quality_words(raw)
+        wanted = str(expected).lower()
+        other = str(task.get("other") or "").lower()
+        correct = bool(words) and words[0] == wanted and wanted != other
+        detail = f"first={words[0] if words else None}"
+    elif kind == "contains":
+        correct = str(expected).lower() in raw.lower()
+        detail = "present" if correct else "missing"
+    elif kind == "json":
+        match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        if match is None:
+            detail = "no-object"
+        else:
+            try:
+                parsed = json.loads(match.group(0))
+            except json.JSONDecodeError:
+                parsed = None
+                detail = "invalid-json"
+            if isinstance(parsed, dict):
+                got = {
+                    str(key).lower(): (
+                        value.lower() if isinstance(value, str) else value
+                    )
+                    for key, value in parsed.items()
+                }
+                correct = all(
+                    got.get(str(key).lower()) == value
+                    for key, value in dict(expected).items()
+                )
+                detail = json.dumps(got, sort_keys=True)
+    else:
+        detail = f"unknown-kind={kind}"
+    return {"id": task["id"], "kind": kind, "correct": correct, "detail": detail}
+
+
+def quality_schedule() -> list[tuple[float, dict[str, Any]]]:
+    """The same twelve prompts, released 50 ms apart, for every policy."""
+    schedule: list[tuple[float, dict[str, Any]]] = []
+    for index, task in enumerate(_QUALITY_TASKS):
+        schedule.append((
+            index * 0.05,
+            {
+                "request_id": f"quality-{task['id']}",
+                "task_id": f"quality-{task['id']}",
+                "step_id": 0,
+                "prompt": task["prompt"],
+                "generation_settings": {
+                    "max_tokens": int(task["max_tokens"]),
+                    "temperature": 0,
+                },
+            },
+        ))
+    return schedule
+
+
+# One resident wide prompt stays in the pool while shorter prompts that fit
+# beside it arrive, and while extra wide prompts that do not fit arrive.
+# 3000 filler words are about 4700 tokens. The resident also asks for 512
+# generated tokens, so two wide budgets do not fit in 8192 and a 64-word
+# prompt plus 32 generated tokens does.
+_OVERLAP_RESIDENT_TOKENS = 512
+# Shorts go out first. One extra wide arrives only after those shorts have
+# already been released, so it cannot occupy every client slot before they do.
+_OVERLAP_EXTRA_TIMES = (1.2,)
+_OVERLAP_SHORT_START = 0.2
+_OVERLAP_SHORT_GAP = 0.45
+_OVERLAP_SHORTS = 8
+
+
+def overlap_mix_schedule(
+    seed: int,
+    prompt_salt: str = "",
+) -> list[tuple[float, dict[str, Any]]]:
+    """One resident wide prompt, extra wides that cannot join it, then shorts that can."""
+    specs: list[tuple[float, str, int, int, int]] = [
+        (0.0, "resident", 0, _SHARED_WIDE_WORDS, _OVERLAP_RESIDENT_TOKENS),
+    ]
+    for index, clock in enumerate(_OVERLAP_EXTRA_TIMES):
+        specs.append((clock, "extra", index, _SHARED_WIDE_WORDS, _SHARED_WIDE_TOKENS))
+    for index in range(_OVERLAP_SHORTS):
+        specs.append((
+            _OVERLAP_SHORT_START + index * _OVERLAP_SHORT_GAP,
+            "short",
+            index,
+            _LIVE_SHORT_WORDS,
+            _LIVE_DECODE_TOKENS,
+        ))
+    specs.sort(key=lambda item: (item[0], item[1] != "short"))
+    schedule: list[tuple[float, dict[str, Any]]] = []
+    for clock, kind, index, words, max_tokens in specs:
+        prompt = build_prompt(
+            f"Request overlap {kind} {prompt_salt} {index}.",
+            words,
+            rng=random.Random(f"{seed}:overlap:{prompt_salt}:{kind}:{index}"),
+        )
+        schedule.append((
+            clock,
+            {
+                "request_id": f"overlap-{kind}-{index}",
+                "task_id": f"overlap-{kind}-task-{index}",
+                "step_id": 0,
+                "prompt": prompt,
+                "generation_settings": {
+                    "max_tokens": max_tokens,
+                    "temperature": 0,
+                    # Hold the resident for the full generation. A natural stop
+                    # would free the pool before the shorts arrive.
+                    **({"ignore_eos": True} if kind == "resident" else {}),
+                },
+            },
+        ))
+    return schedule
+
+
+def _execution_interval(item: Mapping[str, Any]) -> tuple[dt.datetime, dt.datetime] | None:
+    timing = item.get("timing_metadata") or {}
+    start = timing.get("execution_start_time")
+    finish = timing.get("execution_finish_time")
+    if not start or not finish or item.get("status") != "success":
+        return None
+    return dt.datetime.fromisoformat(start), dt.datetime.fromisoformat(finish)
+
+
+def _intervals_overlap(
+    left: tuple[dt.datetime, dt.datetime],
+    right: tuple[dt.datetime, dt.datetime],
+) -> bool:
+    return left[0] < right[1] and right[0] < left[1]
+
+
+async def _run_overlap(
+    *,
+    scheduler_factory: Callable[[Any], Any],
+    backend: Any,
+    metrics: Any,
+    seed: int,
+    prompt_salt: str,
+    parallel_trace: list[tuple[float, float]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Replay the overlap schedule and split results by resident, extra, and short."""
+    samples: list[float] = []
+    stop = asyncio.Event()
+    origin = time.perf_counter()
+    started_at_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+    sampler = asyncio.create_task(
+        _sample_kv(backend, metrics, stop, samples, parallel_trace, origin)
+    )
+    schedule = overlap_mix_schedule(seed, prompt_salt)
+    arrivals = {request["request_id"]: clock for clock, request in schedule}
+    try:
+        scheduler = scheduler_factory(backend)
+        async with scheduler:
+            results, _wall = await _replay(scheduler, schedule)
+    finally:
+        stop.set()
+        await sampler
+    by_kind: dict[str, list[dict[str, Any]]] = {"resident": [], "extra": [], "short": []}
+    for item in results:
+        kind = str(item.get("request_id") or "").split("-")[1]
+        by_kind[kind].append(item)
+    resident_interval = None
+    if by_kind["resident"]:
+        resident_interval = _execution_interval(by_kind["resident"][0])
+    phase_rows: list[dict[str, Any]] = []
+    requested = {
+        "resident": _OVERLAP_RESIDENT_TOKENS,
+        "extra": _SHARED_WIDE_TOKENS,
+        "short": _LIVE_DECODE_TOKENS,
+    }
+    words = {
+        "resident": _SHARED_WIDE_WORDS,
+        "extra": _SHARED_WIDE_WORDS,
+        "short": _LIVE_SHORT_WORDS,
+    }
+    for kind in ("resident", "extra", "short"):
+        group = by_kind[kind]
+        if not group:
+            continue
+        finish = max(arrivals[item["request_id"]] for item in group)
+        for item in group:
+            timing = item.get("timing_metadata") or {}
+            finish = max(finish, arrivals[item["request_id"]] + float(timing.get("total_time_ms") or 0) / 1000)
+        start = min(arrivals[item["request_id"]] for item in group)
+        summary = _summarize_results(group, max(finish - start, 1e-9))
+        window = slice_parallel_trace(parallel_trace, start, finish)
+        prompt_counts = [
+            float((item.get("token_usage") or {}).get("prompt_tokens"))
+            for item in group
+            if item.get("status") == "success"
+            and (item.get("token_usage") or {}).get("prompt_tokens") is not None
+        ]
+        overlaps = 0
+        finished_before = 0
+        if resident_interval is not None and kind != "resident":
+            for item in group:
+                interval = _execution_interval(item)
+                if interval is None:
+                    continue
+                if _intervals_overlap(interval, resident_interval):
+                    overlaps += 1
+                if interval[1] < resident_interval[1]:
+                    finished_before += 1
+        phase_rows.append({
+            "name": kind,
+            "purpose": {
+                "resident": "One wide prompt that occupies the pool for the whole generation.",
+                "extra": "Wide prompts that arrive while the resident is running and do not fit beside it.",
+                "short": "Short prompts that arrive while the resident is running and do fit beside it.",
+            }[kind],
+            "arrival_rate_rps": None,
+            "n_requests": len(group),
+            "max_tokens": requested[kind],
+            "prompt_words": words[kind],
+            "prompt_tokens_p50": _percentile(prompt_counts, 0.50),
+            "t_start_s": round(start, 3),
+            "t_end_s": round(finish, 3),
+            "api_overlap_resident": overlaps,
+            "finished_before_resident": finished_before,
+            "output_check": output_check(group, [requested[kind]] * len(group)),
+            **summary,
+            "parallel": summarize_parallel_trace(window),
+        })
+    peak_kv = max(samples) if samples else None
+    mean_kv = (sum(samples) / len(samples)) if samples else None
+    overall = summarize_parallel_trace(parallel_trace)
+    run = {
+        "policy": "fifo",
+        "policy_name": "server",
+        "concurrency": None,
+        "started_at_utc": started_at_utc,
+        "completed": len(results),
+        "successes": sum(1 for item in results if item.get("status") == "success"),
+        "failures": sum(1 for item in results if item.get("status") != "success"),
+        "wall_s": phase_rows[-1]["t_end_s"] if phase_rows else 0.0,
+        "throughput_rps": None,
+        "goodput_tokens_per_s": None,
+        "latency_p50_ms": None,
+        "latency_p95_ms": None,
+        "api_p50_ms": None,
+        "api_p95_ms": None,
+        "queue_p50_ms": None,
+        "failure_summary": "; ".join(
+            row["failure_summary"] for row in phase_rows if row["failure_summary"]
+        ),
+        "peak_kv_usage_ratio": peak_kv,
+        "mean_kv_usage_ratio": mean_kv,
+        "initial_limit": overall["initial"],
+        "final_limit": overall["final"],
+        "mean_limit": overall["mean"],
+        "increases": overall["increases"],
+        "decreases": overall["decreases"],
+        "server_parallel": overall,
+        "server_parallel_trace": [
+            {"t_s": round(t_s, 3), "parallel_live": value} for t_s, value in parallel_trace
+        ],
+        "reading": (
+            "Resident is one wide prompt. Extra wides do not fit beside it. "
+            "Shorts do. api_overlap_resident counts successes whose server interval "
+            "overlaps the resident's."
+        ),
+    }
+    return run, phase_rows
 
 
 def server_eval_open_jobs(quick: bool = False) -> tuple[ServerCapJob, ...]:
@@ -895,7 +1373,9 @@ def build_phase_schedule(
         raise ValueError("arrival_rate_rps must be positive")
     rng = random.Random(f"{seed}:{scenario.seed}:{prompt_salt}:{phase.name}")
     schedule: list[tuple[float, dict[str, Any]]] = []
-    clock = 0.0
+    clock = float(phase.lead_s)
+    if clock < 0:
+        raise ValueError("lead_s must be non-negative")
     for index in range(phase.n_requests):
         if index:
             clock += rng.expovariate(phase.arrival_rate_rps)
@@ -955,7 +1435,24 @@ def _summarize_results(results: Sequence[Mapping[str, Any]], wall_s: float) -> d
         "api_p50_ms": _percentile(apis, 0.50),
         "api_p95_ms": _percentile(apis, 0.95),
         "queue_p50_ms": _percentile(queues, 0.50),
+        "queue_p95_ms": _percentile(queues, 0.95),
         "failure_summary": _failure_summary(results),
+    }
+
+
+def _compact_record(item: Mapping[str, Any]) -> dict[str, Any]:
+    timing = item.get("timing_metadata") or {}
+    usage = item.get("token_usage") or {}
+    return {
+        "request_id": item.get("request_id"),
+        "task_id": item.get("task_id"),
+        "status": item.get("status"),
+        "error": item.get("error"),
+        "total_time_ms": timing.get("total_time_ms"),
+        "api_time_ms": timing.get("api_time_ms"),
+        "queue_time_ms": timing.get("queue_time_ms"),
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "completion_tokens": usage.get("completion_tokens"),
     }
 
 
@@ -1089,7 +1586,7 @@ def _write_csv(path: Path, report: Mapping[str, Any]) -> None:
     fields = [
         "scenario", "expected_benefit", "policy_name", "concurrency",
         "throughput_rps", "goodput_tokens_per_s", "latency_p50_ms", "latency_p95_ms",
-        "api_p50_ms", "api_p95_ms", "queue_p50_ms", "peak_kv_usage_ratio",
+        "api_p50_ms", "api_p95_ms", "queue_p50_ms", "queue_p95_ms", "peak_kv_usage_ratio",
         "mean_kv_usage_ratio", "final_limit", "mean_limit", "increases", "decreases",
         "successes", "failures", "failure_summary", "wall_s", "started_at_utc",
     ]
@@ -1311,6 +1808,7 @@ async def _run_phases(
     seed: int,
     prompt_salt: str,
     parallel_trace: list[tuple[float, float]],
+    keep_records: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     samples: list[float] = []
     stop = asyncio.Event()
@@ -1357,6 +1855,7 @@ async def _run_phases(
                     "service_by_slot": service_by_slot(
                         results, parallel_trace, t_start, t_end, started_at_utc,
                     ),
+                    **({"records": [_compact_record(item) for item in results]} if keep_records else {}),
                 })
     finally:
         stop.set()
@@ -1910,6 +2409,7 @@ def _csv_run(row: Mapping[str, Any]) -> dict[str, Any]:
         "api_p50_ms": row.get("api_p50_ms"),
         "api_p95_ms": row.get("api_p95_ms"),
         "queue_p50_ms": row.get("queue_p50_ms"),
+        "queue_p95_ms": row.get("queue_p95_ms"),
         "peak_kv_usage_ratio": row.get("peak_kv_usage_ratio"),
         "mean_kv_usage_ratio": row.get("mean_kv_usage_ratio"),
         "final_limit": row.get("final_limit"),
@@ -2160,6 +2660,81 @@ async def _run_eval_agent_job(
     return run, extra
 
 
+async def _run_quality(
+    *,
+    scheduler_factory: Callable[[Any], Any],
+    backend: Any,
+    metrics: Any,
+    parallel_trace: list[tuple[float, float]],
+) -> dict[str, Any]:
+    """Twelve fixed prompts with validators. The text is identical for every policy."""
+    samples: list[float] = []
+    stop = asyncio.Event()
+    origin = time.perf_counter()
+    started_at_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+    sampler = asyncio.create_task(
+        _sample_kv(backend, metrics, stop, samples, parallel_trace, origin)
+    )
+    schedule = quality_schedule()
+    try:
+        scheduler = scheduler_factory(backend)
+        async with scheduler:
+            results, wall = await _replay(scheduler, schedule)
+    finally:
+        stop.set()
+        await sampler
+    by_id = {
+        str(item.get("request_id") or ""): item
+        for item in results
+    }
+    scored: list[dict[str, Any]] = []
+    for task in _QUALITY_TASKS:
+        item = by_id.get(f"quality-{task['id']}", {})
+        response = item.get("response") if isinstance(item.get("response"), str) else ""
+        verdict = score_quality_response(task, response)
+        timing = item.get("timing_metadata") or {}
+        usage = item.get("token_usage") or {}
+        scored.append({
+            **verdict,
+            "status": item.get("status"),
+            "error": item.get("error"),
+            "response": response,
+            "prompt": task["prompt"],
+            "max_tokens": task["max_tokens"],
+            "total_time_ms": timing.get("total_time_ms"),
+            "api_time_ms": timing.get("api_time_ms"),
+            "queue_time_ms": timing.get("queue_time_ms"),
+            "completion_tokens": usage.get("completion_tokens"),
+            "prompt_tokens": usage.get("prompt_tokens"),
+        })
+    summary = _summarize_results(results, wall)
+    correct = sum(1 for row in scored if row["correct"])
+    invalid = sum(1 for row in scored if row["status"] == "success" and not row["correct"])
+    slots = summarize_parallel_trace(parallel_trace)
+    return {
+        "policy": "fifo",
+        "policy_name": "server",
+        "name": "quality",
+        "started_at_utc": started_at_utc,
+        "n_tasks": len(_QUALITY_TASKS),
+        "correct": correct,
+        "incorrect": invalid,
+        "quality_rate": correct / len(_QUALITY_TASKS) if _QUALITY_TASKS else None,
+        "peak_kv_usage_ratio": max(samples) if samples else None,
+        "mean_kv_usage_ratio": (sum(samples) / len(samples)) if samples else None,
+        "server_parallel": slots,
+        "initial_limit": slots["initial"],
+        "final_limit": slots["final"],
+        "increases": slots["increases"],
+        "decreases": slots["decreases"],
+        "records": scored,
+        "output_check": output_check(
+            results, [int(task["max_tokens"]) for task in _QUALITY_TASKS],
+        ),
+        **summary,
+    }
+
+
 async def run_server_eval(
     config: AdaptiveBenchConfig,
     *,
@@ -2182,8 +2757,12 @@ async def run_server_eval(
     rows: list[dict[str, Any]] = []
     csv_rows: list[dict[str, Any]] = []
     for name in wanted:
-        if name == "shared_mix":
+        if name in {"shared_mix", "overlap_mix"}:
             scenario = shared_mix_scenario(config.quick)
+        elif name == "scale_down":
+            scenario = scale_down_scenario(config.quick)
+        elif name == "quality":
+            scenario = scale_down_scenario(config.quick)
         elif name == "agent_mix":
             scenario = open_jobs["quiet"].scenario
         else:
@@ -2199,7 +2778,62 @@ async def run_server_eval(
             )
 
         try:
-            if name == "shared_mix":
+            if name == "overlap_mix":
+                trace = []
+                run, phases = await _run_overlap(
+                    scheduler_factory=factory,
+                    backend=backend,
+                    metrics=metrics,
+                    seed=config.seed + 97,
+                    prompt_salt="overlap",
+                    parallel_trace=trace,
+                )
+                run["name"] = "overlap_mix"
+                run["concurrency"] = config.max_limit
+                run["phases"] = phases
+                extra = []
+                for phase in phases:
+                    extra.append({
+                        "name": f"overlap_mix-{phase['name']}",
+                        "policy_name": "server",
+                        "concurrency": config.max_limit,
+                        **phase,
+                    })
+            elif name == "scale_down":
+                scenario = scale_down_scenario(config.quick)
+                trace = []
+                run, phases = await _run_phases(
+                    scenario=scenario,
+                    scheduler_factory=factory,
+                    backend=backend,
+                    metrics=metrics,
+                    seed=config.seed + scenario.seed,
+                    prompt_salt="scale",
+                    parallel_trace=trace,
+                    keep_records=True,
+                )
+                run["name"] = "scale_down"
+                run["concurrency"] = config.max_limit
+                run["phases"] = phases
+                extra = []
+                for phase in phases:
+                    extra.append({
+                        "name": f"scale_down-{phase['name']}",
+                        "policy_name": "server",
+                        "concurrency": config.max_limit,
+                        **phase,
+                    })
+            elif name == "quality":
+                trace = []
+                run = await _run_quality(
+                    scheduler_factory=factory,
+                    backend=backend,
+                    metrics=metrics,
+                    parallel_trace=trace,
+                )
+                run["concurrency"] = config.max_limit
+                extra = []
+            elif name == "shared_mix":
                 scenario = shared_mix_scenario(config.quick)
                 trace: list[tuple[float, float]] = []
                 run, phases = await _run_phases(
@@ -2283,6 +2917,11 @@ async def run_server_eval(
                     f"completion_p50={check.get('completion_tokens_p50')} "
                     f"requested={check.get('requested_max_tokens_min')}..{check.get('requested_max_tokens_max')}"
                 )
+            if row.get("quality_rate") is not None:
+                lines.append(
+                    f"{'':<22} correct={row.get('correct')}/{row.get('n_tasks')} "
+                    f"incorrect={row.get('incorrect')}"
+                )
         for phase in row.get("phases") or []:
             slots = phase.get("parallel") or {}
             if not slots or slots.get("samples", 0) == 0:
@@ -2300,11 +2939,17 @@ async def run_server_eval(
                 f"{slot_text:>12} "
                 f"{phase.get('successes', 0):>4}"
             )
+            overlap = phase.get("api_overlap_resident")
+            before = phase.get("finished_before_resident")
+            overlap_text = ""
+            if overlap is not None:
+                overlap_text = f" overlap_resident={overlap} finished_before_resident={before}"
             lines.append(
                 f"{'':<22} failures={phase.get('failures')} "
                 f"prompt_tokens_p50={phase.get('prompt_tokens_p50')} "
                 f"short_outputs={check.get('short_outputs')} "
                 f"completion_p50={check.get('completion_tokens_p50')}"
+                f"{overlap_text}"
             )
         for task in row.get("tasks") or []:
             lines.append(
