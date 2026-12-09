@@ -1,0 +1,131 @@
+\documentclass[11pt]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{microtype}
+\usepackage{array}
+
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\tighttable}{\setlength{\tabcolsep}{4pt}\renewcommand{\arraystretch}{1.12}}
+
+\begin{document}
+% Paste from here to \end{document} into the team report.
+\section{Phase 2: Slot affinity and a KV budget}
+
+llama.cpp reuses an agent's earlier context only while that context is still in a slot. A FIFO client gives a freed slot to whichever request is next, usually another agent's, and the new prompt overwrites the old context. The agent's next step then recomputes its history or restores it from the host-RAM prompt cache. In Phase 1's traces about 95\% of each prompt repeats the previous step, yet only about 38\% of prompt tokens were reused. Sharing one pool (\code{--kv-unified}) lets more agents' contexts stay on the GPU, but nothing stops that pool from filling. When it is full, llama.cpp clears idle slots in slot-id order and then fails every running request with \code{Context size has been exceeded}. This section adds two client-side policies: slot affinity, which keeps each agent on the slot that holds its context, and a KV budget, which admits a request only if the shared pool stays under a token limit. An ablation separates what each one contributes.
+
+\subsection{Technique}
+
+Both policies live in one client scheduler. The server is unmodified llama.cpp. The scheduler pins a request to a slot with the \code{id_slot} request field and erases a slot through \code{POST /slots/<id>?action=erase}, which requires \code{--slot-save-path}.
+
+\begin{center}
+\small
+\tighttable
+\begin{tabular}{@{}p{0.25\linewidth}p{0.68\linewidth}@{}}
+\toprule
+\textbf{Rule} & \textbf{Condition} \\
+\midrule
+Home slot & A request whose agent owns a free slot is sent to that slot. \\
+Hold & After a successful step, the slot is held for its agent for up to 2 s. \\
+Homeless request & Takes an empty slot first, then the least recently used slot that is not held. \\
+Skip limit & A request passed over 10 times is dispatched next, even onto a held slot. \\
+Size estimate & \code{ceil(chars / cpt) + max_tokens}. \code{cpt} starts at 3.0 characters per token and becomes the smallest ratio observed in completed requests. \\
+Budget & A request is dispatched only if the estimated tokens of all slot contexts stay at or below the budget, here 120{,}000 of 131{,}072. Otherwise idle contexts are erased in least-recently-used order, and a smaller request may go first within the skip limit. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The budget uses \code{--no-cache-idle-slots}, so idle contexts stay on the GPU instead of moving to host RAM. All runs use Qwen3-1.7B Q8\_0 on the g6.xlarge (NVIDIA L4), a fresh server process per run, and a synthetic workload. Each agent's prompt is its whole conversation so far plus about 1000 (Test 1) or 2000 (Test 2) new words per step, eight agents of eight steps each, 32 output tokens, a 0.7 s tool delay between steps, and no text shared across agents. The request timeout is 180 s. Each configuration ran once.
+
+\begin{center}
+\small
+\tighttable
+\begin{tabular}{@{}lll@{}}
+\toprule
+ & \textbf{Test 1: slot affinity} & \textbf{Test 2: KV budget} \\
+\midrule
+KV mode & per slot & shared pool (\code{--kv-unified}) \\
+Slots & 2 $\times$ 32{,}768 tokens & 8 sharing 131{,}072 tokens \\
+Context size & about 7000 tokens on average & up to about 25{,}000 tokens per agent \\
+Fits in memory & yes & no: about 200{,}000 tokens by step 8 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Slot affinity}
+
+Test 1 has more agents than slots, so FIFO overwrites contexts on almost every dispatch.
+
+\begin{table}[htbp]
+\centering
+\scriptsize
+\tighttable
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+\textbf{Scheduler} & \textbf{Own slot} & \textbf{Reused} & \textbf{RAM restores} & \textbf{Prompt time (s)} & \textbf{API mean (s)} & \textbf{Task mean (s)} & \textbf{Run (s)} & \textbf{Queue p95 (s)} \\
+\midrule
+FIFO & --- & 58.4\% & 48 & 29.2 & 2.10 & 60.3 & 67.3 & 11.7 \\
+Affinity & 57.8\% & 64.3\% & 10 & 23.6 & 1.56 & 54.4 & 70.6 & 16.5 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+All 64 requests succeed under both schedulers. Reused is the share of prompt tokens served from cache (\code{/metrics}). Prompt time sums llama.cpp's per-request prompt-processing time. Affinity raises reuse by 5.9 points and cuts restores from host RAM from 48 to 10. Prompt time falls 19\%, mean API time 26\%, and mean task time 10\%. The whole run is 3.3 s longer, and queue p95 rises from 11.7 to 16.5 s: one agent waited through the full skip limit (10) while other agents' slots were held. FIFO's reuse here comes mostly from RAM restores, which this workload is small enough to allow. With the Phase 1 traces, about 18{,}000 tokens per agent across 20 agents, the RAM cache cannot hold every context; that case was not measured.
+
+\subsection{KV budget}
+
+Test 2 overflows the shared pool by step 8 if nothing is erased.
+
+\begin{table}[htbp]
+\centering
+\scriptsize
+\tighttable
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Scheduler} & \textbf{Tasks} & \textbf{Context errors} & \textbf{Timeouts} & \textbf{Peak KV} & \textbf{Reused} & \textbf{Erased} & \textbf{Run} \\
+\midrule
+FIFO & 0/8 & 8 & 0 & 0.9999 & 69.3\% & --- & aborted at 128.8 s \\
+Affinity + budget & 7/8 & 0 & 1 & 0.896 & 61.4\% & 12 & 408.5 s \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+FIFO fills the pool, and all eight agents fail at step 4 or 5 at the same moment; its reuse covers only the steps before that. With the budget, peak KV stays at 0.896 and no request fails for lack of space. The size estimate is never below the actual size: across 62 requests it is 1.01--1.35$\times$ the prompt plus completion tokens, median 1.02. The cost is speed. Eight requests decode together on one GPU, so API p50 is 28.6 s and p95 72.5 s. The 12 erased contexts are recomputed when their agents return, 18{,}000 to 25{,}000 tokens each, and one of those requests passed the 180 s timeout, so 7 of 8 tasks finished.
+
+\subsection{Ablation}
+
+Test 2 adds a run with slot affinity and no budget, so it differs from the budget run only in the budget.
+
+\begin{table}[htbp]
+\centering
+\scriptsize
+\tighttable
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}llrrrrl@{}}
+\toprule
+\textbf{Test} & \textbf{Scheduler} & \textbf{Tasks} & \textbf{Context errors} & \textbf{Peak KV} & \textbf{Reused} & \textbf{Run} \\
+\midrule
+1 & FIFO & 8/8 & 0 & --- & 58.4\% & 67.3 s \\
+1 & + affinity & 8/8 & 0 & --- & 64.3\% & 70.6 s \\
+2 & FIFO & 0/8 & 8 & 0.9999 & 69.3\% & aborted at 128.8 s \\
+2 & + affinity & 0/8 & 8 & 1.0 & 69.3\% & aborted at 128.6 s \\
+2 & + affinity + budget & 7/8 & 0 & 0.896 & 61.4\% & 408.5 s \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Affinity without the budget fails the same way as FIFO: all eight agents fail at step 4 or 5, at 128.6 against 128.8 s, with the pool full. The budget alone takes the run from 0 to 7 completed tasks and from 8 context errors to 0. Affinity sends 82.6\% of requests to their own slot in this run, yet reuse is 69.3\% for both. With one slot per agent, llama.cpp most likely already returns each agent to the slot whose cached prompt matches best, so there is nothing for affinity to save. Its gain in Test 1 requires more agents than slots. The budget's own cost is reuse: 61.4\% against 69.3\%, from the 12 erased contexts. The budget cannot run without affinity, because choosing a context to erase requires knowing which agent owns which slot.
+
+\subsection{What the evidence establishes}
+
+On a shared pool whose contexts outgrow it, the KV budget is the component that keeps requests from failing: without it, FIFO and affinity both lose all eight tasks at the same step. Slot affinity reduces recomputation when agents outnumber slots, by 19\% of prompt time in Test 1, and adds nothing measurable when every agent has its own slot. Neither policy is free. Holds lengthen the slowest agent, so the whole run is 5\% longer in Test 1, and the budget trades reuse and per-request latency for completion. Each configuration ran once on a synthetic workload; the Test 2 differences are large, while the Test 1 run-time difference is within what repeated runs might move.
+
+\end{document}

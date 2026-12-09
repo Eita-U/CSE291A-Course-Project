@@ -33,6 +33,7 @@ kv_args=()
 if [ "${KV_UNIFIED:-0}" = "1" ]; then
     kv_args+=(--kv-unified)
 fi
+echo "Extra args: ${EXTRA_ARGS:-none}"
 
 "$BINARY" \
     -m "$MODEL" \
@@ -45,5 +46,6 @@ fi
     --slots \
     --jinja \
     ${kv_args+"${kv_args[@]}"} \
+    ${EXTRA_ARGS:-} \
     2>&1 | tee -a "$PROJECT_ROOT/logs/llama-server.log"
 
