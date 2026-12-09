@@ -4,7 +4,7 @@
 
 ## Summary
 
-We added two improvements to the Phase 1 FIFO scheduler. **Slot affinity** cut prompt processing time by 19% in a small test, but did not yet raise overall throughput. **The KV budget** stopped the shared KV pool from crashing: FIFO completed 0 of 8 agent tasks, the new scheduler completed 7 of 8.
+We added two improvements to the Phase 1 FIFO scheduler. **Slot affinity** cut prompt processing time by 19% in a small test, but did not yet raise overall throughput. **The KV budget** stopped the shared KV pool from crashing: FIFO completed 0 of 8 agent tasks, the new scheduler completed 7 of 8. An ablation run with slot affinity but no budget crashed just like FIFO, so the budget is what prevents the crash.
 
 Each result comes from one run per scheduler on a synthetic workload, so treat the numbers as early evidence, not final results.
 
@@ -91,6 +91,32 @@ This builds on slot affinity:
 
 It exposed a new problem: speed. Eight requests running at once on one GPU slowed each other down (median request 28.6 s). Agents whose history was erased had to recompute 18,000 to 25,000 tokens, which took 34 to 75 s. One of those requests passed the 180 s timeout, so 7 of 8 tasks finished instead of 8.
 
+## Ablation: which part does what
+
+To see what each improvement contributes, we turned them on one at a time against the same FIFO baseline. In Test 2 we added a run with slot affinity but **no** KV budget, so the only difference from the budget run is the budget itself.
+
+| Setting | Tasks completed | Overflow failures | Peak pool usage | Prompt tokens reused | Prompt processing time | Run time |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Test 1** (per slot, 2 slots) | | | | | | |
+| FIFO | 8 of 8 | 0 | n/a | 58.4% | 29.2 s | 67.3 s |
+| + slot affinity | 8 of 8 | 0 | n/a | 64.3% | 23.6 s | 70.6 s |
+| **Test 2** (shared pool, 8 slots) | | | | | | |
+| FIFO | 0 of 8 | 8 | 99.99% | 69.3% | crashed | crashed at 2 min 8 s |
+| + slot affinity | 0 of 8 | 8 | 100% | 69.3% | crashed | crashed at 2 min 8 s |
+| + slot affinity + KV budget | 7 of 8 | 0 | 89.6% | 61.4% | 617.1 s | 6 min 48 s |
+
+"Overflow failures" are requests that failed with "Context size has been exceeded." Reuse comes from llama.cpp's `/metrics`; prompt processing time is the sum over all requests of the time llama.cpp spent reading the prompt, so it can exceed the run time when requests overlap. In Test 2, FIFO and affinity-only crashed before finishing, so their reuse covers only the steps before the crash.
+
+What this shows:
+
+- **The KV budget alone prevents the crash.** Slot affinity without the budget failed exactly like FIFO: all 8 agents failed at step 4 or 5, at the same moment, with the pool full. Adding only the budget took the run from 0 to 7 finished tasks and from 8 overflow failures to 0.
+- **Slot affinity helps only when there are more agents than slots.** In Test 1 (8 agents, 2 slots) it raised reuse by 5.9 points and cut prompt time by 19%. In Test 2 (8 agents, 8 slots) it sent 83% of requests to their own slot but reuse did not change (69.3% for both). Most likely, with one slot per agent, llama.cpp already sends each agent back to the slot holding its history (it picks the slot whose cached text best matches the prompt), so there is nothing for affinity to save.
+- **The budget costs reuse.** The budget run reused less (61.4% vs. 69.3%) because it erased 12 conversations to make room, and those agents had to recompute their history later.
+
+We could not test the budget without slot affinity: the budget is built on the affinity scheduler, because it needs to know which agent owns which slot to choose what to erase.
+
+Each setting ran once, on the synthetic workload. The Test 2 differences (0 vs. 7 finished tasks, 8 vs. 0 failures) are large enough that one run is convincing. The Test 1 run-time difference (+5%) is small enough that it may be noise.
+
 ## Limits: the trade-offs
 
 - **Holding a slot vs. fairness.** Holding an agent's slot for its next step saves recomputing its history, but other requests wait meanwhile. That is why mean task time improved in Test 1 while the slowest agent, and so the whole run, finished later.
@@ -103,4 +129,4 @@ Remaining limits of the tests themselves, and the next steps, are in [phase2_slo
 
 ## How to reproduce
 
-See the "Phase 2: slot-affinity scheduler" section of the main `README.md`. Test 1 used `--scheduler fifo|affinity --slots 2 --synthetic` with `CTX_SIZE=65536 PARALLEL=2`. Test 2 used `--slots 8 --synthetic --words-per-step 2000` (affinity with `--kv-budget 120000`) with `CTX_SIZE=131072 PARALLEL=8 EXTRA_ARGS="--kv-unified --no-cache-idle-slots --slot-save-path /tmp/llama-slots"`.
+See the "Phase 2: slot-affinity scheduler" section of the main `README.md`. Test 1 used `--scheduler fifo|affinity --slots 2 --synthetic` with `CTX_SIZE=65536 PARALLEL=2`. Test 2 used `--slots 8 --synthetic --words-per-step 2000` (FIFO; affinity alone; affinity with `--kv-budget 120000`) with `CTX_SIZE=131072 PARALLEL=8 EXTRA_ARGS="--kv-unified --no-cache-idle-slots --slot-save-path /tmp/llama-slots"`.
