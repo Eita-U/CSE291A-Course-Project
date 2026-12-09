@@ -94,6 +94,71 @@ medians from healthy trials; oversize rejects stay in the failure counts).
 `bundle_memory_analysis.py` copies that brief plus the memory tables into
 `memory_analysis_bundle/` and leaves traces and the 1 Hz CSV out.
 
+
+## Adaptive concurrency
+
+One shared 8192-token pool (`KV_UNIFIED=1`). The original binary is the fixed baseline. The adaptive binary keeps `--parallel` as a ceiling and starts at concurrency 1; restart it before every workload. Client commands run from this repository. `PARALLEL` is 1, 2, or 4, and `--fifo` / `--max-limit` match it.
+
+Open the tunnel from your machine. The GPU account is `ubuntu`; use your own key and the current host address.
+
+```bash
+ssh -f -N -L 18081:127.0.0.1:8080 -i /path/to/private_key ubuntu@<gpu-host>
+```
+
+On the GPU host, from `/home/ubuntu/CSE291A-Course-Project`. The model is `models/qwen3-1.7b/Qwen3-1.7B-Q8_0.gguf`. The adaptive log should show `kv_unified = 'true'`, `n_ctx_slot = 8192`, and `starting at 1`.
+
+```bash
+cd /home/ubuntu/CSE291A-Course-Project
+
+# Fixed baseline
+LLAMA_SERVER_BIN=/home/ubuntu/CSE291A-Course-Project/llama.cpp/build/bin/llama-server \
+  PORT=8080 CTX_SIZE=8192 PARALLEL=4 GPU_LAYERS=99 KV_UNIFIED=1 \
+  bash inference_setup/start_server.sh
+
+# Adaptive policy
+LLAMA_SERVER_BIN=/mnt/pa3/llama.cpp-adaptive/build/bin/llama-server \
+  PORT=8080 CTX_SIZE=8192 PARALLEL=4 GPU_LAYERS=99 KV_UNIFIED=1 \
+  bash inference_setup/start_server.sh
+```
+
+`--scenarios` is `dev_saturated` (36×256 tokens at 1.2/s; seed 0 selects the baseline), `quiet`, `burst`, `agent_mix`, or `shared_mix`. Add `--expect-adaptive` only for the adaptive binary. Each run writes `comparison.json` and `summary.csv`.
+
+```bash
+python3 -m examples.run_adaptive_benchmark \
+  --backend qwen --server-eval \
+  --fifo 4 --max-limit 4 \
+  --scenarios dev_saturated \
+  --seed 0 --timeout 900 --backend-timeout 900 \
+  --endpoint http://127.0.0.1:18081/v1/chat/completions \
+  --out results/phase2-shared-kv/fixed-p4-dev-seed0
+
+python3 -m examples.run_adaptive_benchmark \
+  --backend qwen --server-eval \
+  --fifo 4 --max-limit 4 \
+  --scenarios shared_mix \
+  --seed 0 --timeout 900 --backend-timeout 900 \
+  --endpoint http://127.0.0.1:18081/v1/chat/completions \
+  --expect-adaptive \
+  --out results/phase2-shared-kv/adaptive-shared-seed0
+```
+
+The sweep restarts the server per case and skips any directory that already has `comparison.json`. It already uses the two binaries above. Set only your SSH host and local key.
+
+```bash
+SSH_HOST=ubuntu@<gpu-host> SSH_KEY=/path/to/private_key \
+  bash scripts/run_phase2_shared_kv.sh
+```
+
+## Ready-step priority and controlled release
+
+`ReadyStepScheduler` prioritizes ready final steps when they compete with
+earlier non-final steps. The runner supplies the known final step ID.
+The measured standalone setup used 18 tasks per seed, client concurrency 2,
+two inference slots, 4,096 context tokens, and prompt reuse disabled. The
+[team integration runbook](docs/ready_step_integration.md)
+gives the workload mix, arrival schedules, and a pilot configuration for the
+shared-KV adaptive server.
+
 ## Realistic Macrobenchmarks (Task 4)
 
 Prepare `data/processed/trace_32k.parquet` following [data/README.md](data/README.md).
@@ -380,17 +445,18 @@ listening, usually via the SSH tunnel in `inference_setup/README.md`.
 
 ## Layout and verification
 
-- `scheduler/fifo.py`: admission, worker pool, timing, and shutdown.
+- `scheduler/fifo.py`: fixed-concurrency FIFO queue, worker pool, timing, and shutdown.
+- `scheduler/metrics.py`: llama.cpp `/metrics` snapshots and in-process stand-ins.
 - `scheduler/schemas.py`: validated request and typed response contract.
 - `scheduler/mock_llm.py`: local async mock; no external services.
 - `scheduler/qwen_backend.py`: HTTP client for an already-running llama.cpp server.
-- `workload/`: synthetic profiles, dummy-agent runner, suite metrics, and plots.
-- `examples/run_microbenchmarks.py`: mock or Qwen suite runner.
+- `workload/`: synthetic profiles, dummy-agent runner, suite metrics, plots, and the adaptive comparison.
+- `examples/run_microbenchmarks.py`: mock or Qwen FIFO suite runner.
+- `examples/run_adaptive_benchmark.py`: FIFO client for the server-side adaptive concurrency comparison.
 - `inference_setup/`: EC2 install, server start, smoke test, and the basic monitor.
 - `scripts/analyze_memory.py`: join the EC2 CSV to suite windows.
 - `scripts/summarize_microbenchmark.py`: assignment-sized tables from trial metrics.
 - `scripts/bundle_memory_analysis.py`: high-level memory bundle, without traces.
-- `tests/`: FIFO ordering, workload construction, Qwen HTTP mapping, and suite checks.
+- `tests/`: FIFO ordering, server-concurrency workloads, workload construction, Qwen HTTP mapping, and suite checks.
 
-The queue and backend execution are separated so a later policy can replace
-admission and dispatch. Phase 2 memory-aware policies are outside this baseline.
+The queue and backend execution are separated. Server-side adaptive concurrency changes how many llama.cpp slots accept work. The client stays FIFO.
