@@ -1,0 +1,528 @@
+# Diff of the adaptive llama-server against llama.cpp commit d854d98bae598388ecea1ed84396587e5edc326d.
+# Files: tools/server/server-context.cpp, server-queue.h, server-queue.cpp.
+# Apply from the llama.cpp root with: patch -p0 < inference_setup/fit-gated-llama-server.patch
+--- tools/server/server-context.cpp	2026-11-04 05:24:29.116104293 +0000
++++ tools/server/server-context.cpp	2026-12-09 08:04:33.079306694 +0000
+@@ -1,4 +1,45 @@
+ #include "server-context.h"
++
++namespace {
++std::atomic<int> g_parallel_live{1};
++std::atomic<uint64_t> g_adapt_invocations{0};
++std::atomic<uint64_t> g_adapt_decisions{0};
++std::atomic<uint64_t> g_adapt_fit_scans{0};
++std::atomic<uint64_t> g_adapt_holds{0};
++std::atomic<uint64_t> g_adapt_increases{0};
++std::atomic<uint64_t> g_adapt_decreases_performance{0};
++std::atomic<uint64_t> g_adapt_decreases_idle{0};
++std::atomic<uint64_t> g_adapt_launch_checks{0};
++std::atomic<uint64_t> g_adapt_launch_defers{0};
++std::atomic<uint64_t> g_adapt_decision_us_sum{0};
++std::atomic<uint64_t> g_adapt_decision_us_max{0};
++std::atomic<uint64_t> g_adapt_decision_us_median{0};
++
++
++std::string adaptive_parallel_metric_line() {
++    auto line = [&](const char * name, const char * help, uint64_t value) {
++        return std::string("# HELP llamacpp:") + name + " " + help + "\n"
++            + "# TYPE llamacpp:" + name + " counter\n"
++            + "llamacpp:" + name + " " + std::to_string(value) + "\n";
++    };
++    return std::string("# HELP llamacpp:parallel_live Slots currently allowed to accept work\n")
++        + "# TYPE llamacpp:parallel_live gauge\n"
++        + "llamacpp:parallel_live " + std::to_string(g_parallel_live.load()) + "\n"
++        + line("adapt_invocations", "Calls of the adaptive concurrency controller", g_adapt_invocations.load())
++        + line("adapt_decisions", "Controller calls that passed the 500 ms gate", g_adapt_decisions.load())
++        + line("adapt_fit_scans", "Deferred requests examined by an increase check", g_adapt_fit_scans.load())
++        + line("adapt_holds", "Increase checks refused because no waiting request fit", g_adapt_holds.load())
++        + line("adapt_increases", "Successful concurrency increases", g_adapt_increases.load())
++        + line("adapt_decreases_performance", "Decreases caused by slow decode", g_adapt_decreases_performance.load())
++        + line("adapt_decreases_idle", "Decreases caused by a sustained idle server", g_adapt_decreases_idle.load())
++        + line("adapt_launch_checks", "Launch-time KV fit checks", g_adapt_launch_checks.load())
++        + line("adapt_launch_defers", "Launch-time fit checks that deferred a request", g_adapt_launch_defers.load())
++        + line("adapt_decision_us_sum", "Total microseconds spent in controller decisions", g_adapt_decision_us_sum.load())
++        + line("adapt_decision_us_max", "Longest controller decision in microseconds", g_adapt_decision_us_max.load())
++        + line("adapt_decision_us_median", "Median controller decision in microseconds", g_adapt_decision_us_median.load());
++}
++}
++
+ #include <atomic>
+ #include <thread>
+ #include "base64.hpp"
+@@ -25,6 +66,8 @@
+ #include <algorithm>
+ #include <cstddef>
+ #include <cinttypes>
++#include <chrono>
++#include <cmath>
+ #include <deque>
+ #include <exception>
+ #include <memory>
+@@ -316,6 +359,8 @@
+ 
+     // effective generation limit for the current task, -1 means unlimited
+     int32_t n_predict_max = -1;
++    // Prompt plus requested generation, reserved in the shared KV pool.
++    int32_t kv_need = 0;
+ 
+     size_t last_nl_pos = 0;
+ 
+@@ -445,6 +490,7 @@
+         n_accepted_per_pos.clear();
+ 
+         n_predict_max = -1;
++        kv_need = 0;
+ 
+         llama_set_sampler(ctx_tgt, id, nullptr);
+ 
+@@ -1109,6 +1155,20 @@
+     // Necessary similarity of prompt for slot selection
+     float slot_prompt_similarity = 0.0f;
+ 
++    // --parallel is the allocated ceiling. n_parallel_live is how many of
++    // those slots may accept a new task. Decode latency and sustained
++    // idleness move it. A request that does not fit is not a reason to open
++    // another slot.
++    int n_parallel_live = 1;
++    int64_t t_adapt_next_us = 0;
++    int64_t t_increase_ready_us = 0;
++    int64_t t_idle_since_us = 0;
++    int adapt_patience = 0;
++    double adapt_base_ms = 0.0;
++    bool adapt_have_base = false;
++    std::deque<double> adapt_ms_window;
++    std::deque<uint64_t> adapt_decision_us;
++
+     std::string model_name; // name of the loaded model, to be used by API
+     std::set<std::string> model_aliases; // additional names for the model
+     std::set<std::string> model_tags;    // informational tags
+@@ -1465,6 +1525,30 @@
+         SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
+                 params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
+ 
++        n_parallel_live = 1;
++        g_parallel_live.store(n_parallel_live);
++        adapt_patience = 0;
++        adapt_have_base = false;
++        adapt_base_ms = 0.0;
++        adapt_ms_window.clear();
++        adapt_decision_us.clear();
++        t_adapt_next_us = 0;
++        t_increase_ready_us = 0;
++        t_idle_since_us = 0;
++        g_adapt_invocations.store(0);
++        g_adapt_decisions.store(0);
++        g_adapt_fit_scans.store(0);
++        g_adapt_holds.store(0);
++        g_adapt_increases.store(0);
++        g_adapt_decreases_performance.store(0);
++        g_adapt_decreases_idle.store(0);
++        g_adapt_launch_checks.store(0);
++        g_adapt_launch_defers.store(0);
++        g_adapt_decision_us_sum.store(0);
++        g_adapt_decision_us_max.store(0);
++        g_adapt_decision_us_median.store(0);
++        SRV_INF("adaptive parallel: ceiling %d, starting at %d\n", params_base.n_parallel, n_parallel_live);
++
+         // initialize slots
+         for (int i = 0; i < params_base.n_parallel; i++) {
+             slots.emplace_back();
+@@ -1637,6 +1721,9 @@
+         queue_tasks.on_update_slots([this]() {
+             update_slots();
+         });
++        queue_tasks.on_poll_while_idle([this]() {
++            return n_parallel_live > 1;
++        });
+         queue_tasks.on_sleeping_state([this](bool sleeping) {
+             handle_sleeping_state(sleeping);
+         });
+@@ -1778,6 +1865,9 @@
+         // if a specific slot is requested, use it (still goes through cache update logic below)
+         if (task.id_slot != -1) {
+             ret = get_slot_by_id(task.id_slot);
++            if (ret && ret->id >= n_parallel_live) {
++                return nullptr;
++            }
+             if (ret) {
+                 // a busy slot is returned untouched, the caller defers the task
+                 if (ret->is_processing()) {
+@@ -1796,6 +1886,9 @@
+                 if (task.id_slot != -1 && slot.id != task.id_slot) {
+                     continue;
+                 }
++                if (slot.id >= n_parallel_live) {
++                    continue;
++                }
+ 
+                 // skip the slot if it is not available
+                 if (slot.is_processing()) {
+@@ -1924,6 +2017,27 @@
+         return output;
+     }
+ 
++    int kv_need_of(const server_task & task) const {
++        const int predict = task.params.n_predict > 0 ? task.params.n_predict : 0;
++        return task.n_tokens() + predict;
++    }
++
++    // Cells still held by every slot except the one about to be overwritten.
++    int kv_reserved_except(int slot_id) const {
++        int used = 0;
++        for (const auto & slot : slots) {
++            if (slot.id == slot_id) {
++                continue;
++            }
++            if (slot.is_processing()) {
++                used += slot.kv_need > 0 ? slot.kv_need : slot.prompt.n_tokens();
++            } else {
++                used += slot.prompt.n_tokens();
++            }
++        }
++        return used;
++    }
++
+     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+         // process per-request lora adapters
+         if (!task.params.lora.empty()) {
+@@ -2053,6 +2167,7 @@
+ 
+         // the per-request limit takes priority over the global one
+         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
++        slot.kv_need = kv_need_of(task);
+ 
+         slot.task = std::make_unique<const server_task>(std::move(task));
+ 
+@@ -2600,6 +2715,9 @@
+     std::vector<server_slot *> get_free_slots(size_t n_slots_needed, int exclude_id_slot) {
+         std::vector<server_slot *> free_slots;
+         for (auto & slot : slots) {
++            if (slot.id >= n_parallel_live) {
++                continue;
++            }
+             if (!slot.is_processing() && slot.id != exclude_id_slot) {
+                 free_slots.push_back(&slot);
+             }
+@@ -3004,9 +3122,34 @@
+                             SRV_ERR("failed to launch slot with parent task, id_task = %d\n", id_task);
+                             break; // drop the task
+                         }
+-                    } else if (!launch_slot_with_task(*slot, std::move(task))) {
+-                        SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
+-                        break; // drop the task
++                    } else {
++                        // A shared pool is one budget. A request that does not fit
++                        // stays deferred until an earlier sequence releases its cells.
++                        if (params_base.kv_unified) {
++                            g_adapt_launch_checks.fetch_add(1, std::memory_order_relaxed);
++                            const int need = kv_need_of(task);
++                            bool fits = false;
++                            while (!fits) {
++                                if (kv_reserved_except(slot->id) + need <= n_ctx - 32) {
++                                    fits = true;
++                                    break;
++                                }
++                                if (!try_clear_idle_slots()) {
++                                    g_adapt_launch_defers.fetch_add(1, std::memory_order_relaxed);
++                                    SRV_INF("shared KV defer: need=%d reserved=%d n_ctx=%d id_task=%d\n",
++                                            need, kv_reserved_except(slot->id), n_ctx, id_task);
++                                    queue_tasks.defer(std::move(task));
++                                    break;
++                                }
++                            }
++                            if (!fits) {
++                                break;
++                            }
++                        }
++                        if (!launch_slot_with_task(*slot, std::move(task))) {
++                            SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
++                            break; // drop the task
++                        }
+                     }
+ 
+                     if (params_base.cache_idle_slots) {
+@@ -3476,6 +3619,7 @@
+     }
+ 
+     void update_slots() {
++        adapt_parallel();
+ #ifdef DEBUG_TIMINGS
+         static int64_t t_prev = 0;
+         int64_t t_start = ggml_time_us();
+@@ -5078,6 +5222,180 @@
+         metrics_flush_prompt();
+     }
+ 
++
++    void note_adaptive_sample(double ms) {
++        if (!(ms > 0.0) || !std::isfinite(ms)) {
++            return;
++        }
++        adapt_ms_window.push_back(ms);
++        while ((int) adapt_ms_window.size() > 8) {
++            adapt_ms_window.pop_front();
++        }
++        if (!adapt_have_base) {
++            adapt_base_ms = ms;
++            adapt_have_base = true;
++            return;
++        }
++        // Samples taken while decode is slow must not redefine the baseline.
++        if (ms <= 1.25 * adapt_base_ms) {
++            const double alpha = ms < adapt_base_ms ? 0.5 : 0.05;
++            adapt_base_ms = alpha * ms + (1.0 - alpha) * adapt_base_ms;
++        }
++    }
++
++    void adapt_parallel() {
++        const int64_t now = ggml_time_us();
++        g_adapt_invocations.fetch_add(1, std::memory_order_relaxed);
++        if (now < t_adapt_next_us) {
++            return;
++        }
++        t_adapt_next_us = now + 500000;
++        g_adapt_decisions.fetch_add(1, std::memory_order_relaxed);
++        struct adapt_decision_timer {
++            std::deque<uint64_t> * samples;
++            std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
++            ~adapt_decision_timer() {
++                const uint64_t us = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
++                    std::chrono::steady_clock::now() - t0).count();
++                samples->push_back(us);
++                while (samples->size() > 512) {
++                    samples->pop_front();
++                }
++                std::vector<uint64_t> ordered(samples->begin(), samples->end());
++                std::sort(ordered.begin(), ordered.end());
++                g_adapt_decision_us_sum.fetch_add(us, std::memory_order_relaxed);
++                uint64_t prev = g_adapt_decision_us_max.load(std::memory_order_relaxed);
++                while (us > prev && !g_adapt_decision_us_max.compare_exchange_weak(
++                    prev, us, std::memory_order_relaxed)) {
++                }
++                g_adapt_decision_us_median.store(ordered[ordered.size() / 2], std::memory_order_relaxed);
++            }
++        } adapt_timer{&adapt_decision_us};
++
++        const int ceiling = params_base.n_parallel;
++        if (ceiling <= 1) {
++            n_parallel_live = 1;
++            g_parallel_live.store(n_parallel_live);
++            return;
++        }
++        n_parallel_live = std::max(1, std::min(ceiling, n_parallel_live));
++
++        int busy = 0;
++        for (auto & slot : slots) {
++            if (slot.id < n_parallel_live && slot.is_processing()) {
++                busy++;
++            }
++        }
++        const int deferred = (int) queue_tasks.queue_tasks_deferred_size();
++        // Opening another slot is useful only when some waiting request would
++        // fit beside the cells already reserved. A fit-deferral is not demand.
++        // This scan does not clear slots or launch work.
++        const int candidate = n_parallel_live;
++        const int reserved = kv_reserved_except(candidate);
++        int fit_need = 0;
++        bool any_waiting = false;
++        bool any_fits = false;
++        queue_tasks.for_each_deferred_task([&](const server_task & task) {
++            switch (task.type) {
++                case SERVER_TASK_TYPE_COMPLETION:
++                case SERVER_TASK_TYPE_INFILL:
++                case SERVER_TASK_TYPE_TRANSCRIBE_RT:
++                case SERVER_TASK_TYPE_EMBEDDING:
++                case SERVER_TASK_TYPE_RERANK:
++                case SERVER_TASK_TYPE_TTS:
++                case SERVER_TASK_TYPE_DECISION:
++                    break;
++                default:
++                    return;
++            }
++            g_adapt_fit_scans.fetch_add(1, std::memory_order_relaxed);
++            const int need = kv_need_of(task);
++            if (!any_waiting || need < fit_need) {
++                fit_need = need;
++            }
++            any_waiting = true;
++            if (reserved + need <= n_ctx - 32) {
++                any_fits = true;
++            }
++        });
++        const bool demand = any_fits && busy >= n_parallel_live;
++        if (any_waiting && !any_fits && busy >= n_parallel_live && n_parallel_live < ceiling) {
++            g_adapt_holds.fetch_add(1, std::memory_order_relaxed);
++            SRV_INF("adaptive parallel hold: waiting request does not fit need=%d reserved=%d n_ctx=%d\n",
++                    fit_need, reserved, n_ctx);
++        }
++
++        double median = 0.0;
++        if (!adapt_ms_window.empty()) {
++            std::vector<double> ordered(adapt_ms_window.begin(), adapt_ms_window.end());
++            std::sort(ordered.begin(), ordered.end());
++            median = ordered[ordered.size() / 2];
++        }
++        const bool enough = (int) adapt_ms_window.size() >= 4 && adapt_have_base;
++        const bool degraded = enough && median >= 1.50 * adapt_base_ms;
++        const bool hot = enough && median > 1.25 * adapt_base_ms;
++
++        auto commit = [&](int next, const char * reason) {
++            next = std::max(1, std::min(ceiling, next));
++            if (next == n_parallel_live) {
++                return;
++            }
++            SRV_INF("adaptive parallel %d -> %d (%s, deferred=%d, busy=%d, ms=%.2f, base=%.2f, n=%zu)\n",
++                    n_parallel_live, next, reason, deferred, busy, median, adapt_base_ms, adapt_ms_window.size());
++            if (std::strcmp(reason, "increase") == 0) {
++                g_adapt_increases.fetch_add(1, std::memory_order_relaxed);
++            } else if (std::strcmp(reason, "decrease_performance") == 0) {
++                g_adapt_decreases_performance.fetch_add(1, std::memory_order_relaxed);
++            } else if (std::strcmp(reason, "decrease_idle") == 0) {
++                g_adapt_decreases_idle.fetch_add(1, std::memory_order_relaxed);
++            }
++            n_parallel_live = next;
++            g_parallel_live.store(n_parallel_live);
++            t_increase_ready_us = now + 2000000;
++            adapt_patience = 0;
++        };
++
++        if (degraded && n_parallel_live > 1) {
++            int reduced = (int) std::ceil(n_parallel_live * 0.5 - 1e-12);
++            if (reduced >= n_parallel_live) {
++                reduced = n_parallel_live - 1;
++            }
++            commit(std::max(1, reduced), "decrease_performance");
++            return;
++        }
++        // A drop in arrivals makes decode faster, so the latency rule above
++        // cannot see it. Two seconds with nothing running and nothing waiting
++        // is the observation. The same halving and cooldown apply.
++        const bool idle = busy == 0 && !any_waiting;
++        if (!idle) {
++            t_idle_since_us = 0;
++        } else if (n_parallel_live > 1) {
++            if (t_idle_since_us == 0) {
++                t_idle_since_us = now;
++            }
++            if (now - t_idle_since_us >= 2000000 && now >= t_increase_ready_us) {
++                int reduced = (int) std::ceil(n_parallel_live * 0.5 - 1e-12);
++                if (reduced >= n_parallel_live) {
++                    reduced = n_parallel_live - 1;
++                }
++                t_idle_since_us = 0;
++                commit(std::max(1, reduced), "decrease_idle");
++                return;
++            }
++        }
++        if (!demand || n_parallel_live >= ceiling || now < t_increase_ready_us || hot) {
++            if (!demand || hot) {
++                adapt_patience = 0;
++            }
++            return;
++        }
++        if (++adapt_patience < 2) {
++            return;
++        }
++        adapt_patience = 0;
++        commit(n_parallel_live + 1, "increase");
++    }
++
+     void metrics_on_prediction(const server_slot & slot) {
+         const uint64_t t_us    = slot.stats.t_gen_us();
+         const uint64_t n       = slot.stats.n_gen;
+@@ -5099,6 +5417,10 @@
+         for (size_t i = 0; i < src.size(); i++) {
+             dst[i] += src[i];
+         }
++        const double ms = slot.stats.t_gen_per_token_ms();
++        if (ms > 0.0) {
++            note_adaptive_sample(ms);
++        }
+     }
+ };
+ 
+@@ -5655,7 +5977,7 @@
+             tmp.metrics = cached_metrics;
+             res->content_type = "text/plain; version=0.0.4";
+             res->status = 200;
+-            res->data = tmp.to_metrics();
++            res->data = tmp.to_metrics() + adaptive_parallel_metric_line();
+             // the gauges are averaged over the window between two scrapes
+             cached_metrics.reset_bucket();
+             should_reset_buckets = true;
+@@ -5696,7 +6018,7 @@
+             res->headers["Process-Start-Time-Unix"] = std::to_string(res_task->metrics.t_start);
+             res->content_type = "text/plain; version=0.0.4";
+             res->status = 200;
+-            res->data = res_task->to_metrics();
++            res->data = res_task->to_metrics() + adaptive_parallel_metric_line();
+         }
+ 
+         return res;
+--- tools/server/server-queue.h	2026-10-26 07:07:31.744396622 +0000
++++ tools/server/server-queue.h	2026-12-09 08:04:33.079763624 +0000
+@@ -44,6 +44,7 @@
+     // callback functions
+     std::function<bool(server_task &&, bool)> callback_new_task;
+     std::function<void(void)>                 callback_update_slots;
++    std::function<bool()>                     callback_poll_while_idle;
+     std::vector<std::function<void(bool)>>    callback_sleeping_state;
+ 
+ public:
+@@ -109,6 +110,16 @@
+         return queue_tasks_deferred.size();
+     }
+ 
++    // Read-only scan. Does not pop, defer, or clear. The caller must not
++    // re-enter the queue from fn: this holds mutex_tasks.
++    template <typename Fn>
++    void for_each_deferred_task(Fn && fn) {
++        std::unique_lock<std::mutex> lock(mutex_tasks);
++        for (const server_task & task : queue_tasks_deferred) {
++            fn(task);
++        }
++    }
++
+     //
+     // Functions below are not thread-safe, must only be used before start_loop() is called
+     //
+@@ -127,6 +138,13 @@
+         callback_update_slots = std::move(callback);
+     }
+ 
++    // While this returns true and the queue is idle, start_loop wakes every
++    // 500 ms so the controller can observe the idle interval. The callback
++    // must not take mutex_tasks.
++    void on_poll_while_idle(std::function<bool()> callback) {
++        callback_poll_while_idle = std::move(callback);
++    }
++
+     // Register callback for sleeping state change; multiple callbacks are allowed
+     // for example: register order cb0, cb1, cb2
+     // entering sleep: queue.sleeping = true --> cb0(true) --> cb1(true) --> cb2(true)
+--- tools/server/server-queue.cpp	2026-10-26 07:07:31.743396600 +0000
++++ tools/server/server-queue.cpp	2026-12-09 08:04:33.080020500 +0000
+@@ -350,14 +350,20 @@
+                 condition_tasks.notify_all(); // notify wait_until_no_sleep()
+                 break; // process new tasks
+             } else {
+-                // wait for new tasks or timeout for checking sleeping condition
+-                bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
++                // An idle server otherwise blocks here until the next request,
++                // so a controller that needs to watch an idle interval never
++                // runs. Poll only while the callback asks for it.
++                const bool poll = callback_poll_while_idle && callback_poll_while_idle();
++                const auto slice = poll ? std::chrono::milliseconds(500) : max_wait_time;
++                bool res = condition_tasks.wait_for(lock, slice, [&]{
+                     return (!queue_tasks.empty() || !running);
+                 });
+                 if (res) {
+                     break; // new task arrived or terminate
+                 }
+-                // otherwise, loop again to check sleeping condition
++                if (poll) {
++                    break; // update_slots, so the controller observes this idle interval
++                }
+             }
+         }
+     }
