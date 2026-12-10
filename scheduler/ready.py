@@ -24,6 +24,28 @@ class TaskAdmission:
     successful_steps: int = 0
     final_step_id: int | None = None
 
+def choose_continuation_candidate(first_new: int | None , first_continuation: int | None, head_wait_s, burst, max_burst, max_wait_s) -> tuple[int, str]:
+    if first_continuation is None:
+        return 0, "fifo"
+
+    burst_due = (
+        first_new is not None
+        and max_burst is not None
+        and burst >= max_burst
+    )
+
+    if (
+        (first_new == 0 or burst_due)
+        and max_wait_s is not None
+        and head_wait_s >= max_wait_s
+    ):
+        return 0, "aged_fifo"
+
+    if first_new is not None and burst_due:
+        return first_new, "new_task_turn"
+
+    return first_continuation, "continuation"
+
 
 class _ReadyQueue(asyncio.Queue):
     """Choose at worker pull time; never prefill another backend FIFO queue."""
@@ -71,14 +93,16 @@ class _ReadyQueue(asyncio.Queue):
                         else:
                             index, reason = i, "final_step"
                         break
-        elif owner.prioritize_continuations and first_continuation is not None:
-            if ((opportunity or burst_due) and owner.max_ready_wait_s is not None
-                    and started - first.queued_at >= owner.max_ready_wait_s):
-                reason = "aged_fifo"
-            elif burst_due:
-                index, reason = first_new, "new_task_turn"
-            else:
-                index, reason = first_continuation, "continuation"
+        # elif owner.prioritize_continuations and first_continuation is not None:
+        #     if ((opportunity or burst_due) and owner.max_ready_wait_s is not None
+        #             and started - first.queued_at >= owner.max_ready_wait_s):
+        #         reason = "aged_fifo"
+        #     elif burst_due:
+        #         index, reason = first_new, "new_task_turn"
+        #     else:
+        #         index, reason = first_continuation, "continuation"
+        elif owner.prioritize_continuations:
+            index, reason = choose_continuation_candidate(first_new=first_new, first_continuation=first_continuation, head_wait_s=started - first.queued_at, burst=self.burst, max_burst=owner.max_continuation_burst, max_wait_s=owner.max_ready_wait_s,)
         item = self._queue[index]
         del self._queue[index]
         if owner.max_head_skips is not None:

@@ -78,12 +78,20 @@ async def _replay_admitted_task(scheduler, task, progress, counts, cache_prompt,
     }
 
 
-async def replay_trace(scheduler, tasks: dict[str, pd.DataFrame], cache_prompt: bool = True, pre_gap_scale: float = 1.0) -> dict[str, dict]:
+async def replay_trace(scheduler, tasks: dict[str, pd.DataFrame], cache_prompt: bool = True, pre_gap_scale: float = 1.0, arrival_interval = 0.0) -> dict[str, dict]:
     task_ids = list(tasks)
 
     counts = {"failed": 0, "timeout": 0, "skipped": 0}
 
     with tqdm(total=sum(len(task) for task in tasks.values()), desc="Replaying requests", unit="req") as progress:
-        results = await asyncio.gather(*(replay_task(scheduler, tasks[task_id], progress, counts, cache_prompt, pre_gap_scale) for task_id in task_ids))
+        async def replay_after_delay(index, task_id):
+            if index > 0 and arrival_interval > 0:
+                await asyncio.sleep(index * arrival_interval)
+            return await replay_task(
+                scheduler, tasks[task_id], progress, counts,
+                cache_prompt, pre_gap_scale,
+            )
+
+        results = await asyncio.gather(*(replay_after_delay(index, task_id) for index, task_id in enumerate(task_ids)))
 
     return dict(zip(task_ids, results))

@@ -23,6 +23,8 @@ server_metrics = [
     'prompt_cache_saves_total', 'prompt_cache_loads_total', 'prompt_cache_loaded_tokens_total', 'prompt_cache_evictions_total',
     # queueing (gauges)
     'requests_processing', 'requests_deferred',
+    # adaptive concurrency
+    'parallel_live',
 ]
 
 def find_llama_server():

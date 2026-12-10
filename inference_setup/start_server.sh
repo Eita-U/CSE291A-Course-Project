@@ -28,6 +28,8 @@ echo "Context size: ${CTX_SIZE:-4096}"
 echo "Parallel slots: ${PARALLEL:-2}"
 echo "GPU layers: ${GPU_LAYERS:-99}"
 echo "KV cache: ${KV_UNIFIED:-0}"
+echo "KV cache K type: ${KV_CACHE_TYPE_K:-f16}"
+echo "KV cache V type: ${KV_CACHE_TYPE_V:-f16}"
 
 kv_args=()
 if [ "${KV_UNIFIED:-0}" = "1" ]; then
@@ -42,6 +44,8 @@ echo "Extra args: ${EXTRA_ARGS:-none}"
     --ctx-size "${CTX_SIZE:-4096}" \
     --parallel "${PARALLEL:-2}" \
     --n-gpu-layers "${GPU_LAYERS:-99}" \
+    --cache-type-k "${KV_CACHE_TYPE_K:-f16}" \
+    --cache-type-v "${KV_CACHE_TYPE_V:-f16}" \
     --metrics \
     --slots \
     --jinja \

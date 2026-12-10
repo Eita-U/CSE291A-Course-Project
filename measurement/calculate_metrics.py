@@ -26,6 +26,35 @@ def filter_memory_by_time(results, memory):
         if start <= datetime.fromisoformat(row["utc_time"]) <= finish
     ]
 
+def calculate_concurrency_change(memory):
+    parallel_max = 0
+    parallel_count = defaultdict(int)
+    for row in memory:
+        parallel = row.get("parallel_live")
+        if parallel not in (None, ""):
+            parallel = int(parallel)
+            if parallel > parallel_max:
+                parallel_max = parallel
+            parallel_count[parallel] += 1
+
+    total = sum(parallel_count.values())
+    parallel_ratio = {parallel: count / total for parallel, count in parallel_count.items()}
+    return {
+        "parallel_max": parallel_max if total else None,
+        "parallel_ratio": parallel_ratio
+    }
+
+def calculate_prompt_cache_ram(memory):
+    total_saves = int(memory[-1]["prompt_cache_saves_total"]) - int(memory[0]["prompt_cache_saves_total"])
+    total_loads = int(memory[-1]["prompt_cache_loads_total"]) - int(memory[0]["prompt_cache_loads_total"])
+    total_reused_tokens = int(memory[-1]["prompt_cache_loaded_tokens_total"]) - int(memory[0]["prompt_cache_loaded_tokens_total"])
+
+    return {
+        "total_saves": total_saves,
+        "total_loads": total_loads,
+        "total_reused_tokens": total_reused_tokens,
+    }
+
 def calculate_output_length_difference(results):
     pairs = [(request["target_output_tokens"], request["token_usage"]["completion_tokens"]) for task in results["tasks"].values() for request in task["requests"] if request["status"] == "success" and request["token_usage"].get("completion_tokens") is not None]
 

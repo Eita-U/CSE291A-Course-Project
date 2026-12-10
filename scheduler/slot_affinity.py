@@ -34,9 +34,12 @@ import math
 from dataclasses import dataclass, field
 from time import perf_counter as _perf
 from typing import Any, Awaitable, Callable
+from collections import deque
 
 from .fifo import LLMBackend, _build_response, _Pending, _utc_now, _validate_result
 from .schemas import InferenceRequest, InferenceResponse, RequestStatus
+from .ready import choose_continuation_candidate
+from .prefix_aware import _serialize_prompt, choose_prefix_candidate
 
 
 @dataclass
@@ -71,6 +74,8 @@ class SlotAffinityScheduler:
         hold_s: float = 2.0, max_skips: int = 3,
         kv_budget: int | None = None,
         evict: Callable[[int], Awaitable[Any]] | None = None,
+        ready_priority: bool = False,
+        prefix_priority: bool = False,
     ) -> None:
         if type(slots) is not int or slots < 1:
             raise ValueError("slots must be a positive integer")
@@ -109,6 +114,17 @@ class SlotAffinityScheduler:
         self._aborting = False
         self._shutdown_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+
+        if ready_priority and prefix_priority:
+            raise ValueError("Choose either Ready-step or Prefix-aware priority")
+
+        self.ready_priority = ready_priority
+        self._successful_tasks: set[str] = set()
+        self._continuation_burst = 0
+        self.policy_decisions: list[dict[str, Any]] = []
+
+        self.prefix_priority = prefix_priority
+        self._prefix_history: deque[str] = deque(maxlen=2)
 
     @property
     def concurrency(self) -> int:
@@ -198,6 +214,83 @@ class SlotAffinityScheduler:
                 return chosen
         return chosen if idle_pool else None
 
+    def _ready_candidate(self) -> tuple[int, str]:
+        first_new = None
+        first_continuation = None
+
+        for index, entry in enumerate(self._waiting):
+            task_id = entry.item.request.task_id
+            if task_id in self._successful_tasks:
+                if first_continuation is None:
+                    first_continuation = index
+
+            elif first_new is None:
+                first_new = index
+
+            if first_new is not None and first_continuation is not None:
+                break
+
+        return choose_continuation_candidate(
+            first_new=first_new,
+            first_continuation=first_continuation,
+            head_wait_s=_perf() - self._waiting[0].item.queued_at,
+            burst=self._continuation_burst,
+            max_burst=3,
+            max_wait_s=30.0,
+        )
+
+    def _choose_preferred(self, free: list[_Slot], now: float,) -> tuple[int, _Slot, list[_Slot]] | None:
+        if self.prefix_priority:
+            preferred, reason, similarity = choose_prefix_candidate(
+                candidates=[entry.item for entry in self._waiting[:8]],
+                history=self._prefix_history,
+                now=_perf(),
+                max_wait_s=10.0,
+                min_shared_chars=64,
+            )
+            policy_log = {
+                "prefix_reason": reason,
+                "preferred_common_prefix_chars": similarity,
+            }
+            preferred_reason = "prefix_candidate"
+        else:
+            preferred, reason = self._ready_candidate()
+            policy_log = {"ready_reason": reason}
+            preferred_reason = "ready_candidate"
+        preferred_request_id = self._waiting[preferred].item.request.request_id
+        candidates = [preferred]
+        candidates.extend(index for index in range(len(self._waiting)) if index != preferred)
+
+        preferred_blocked_by = None
+
+        for index in candidates:
+            entry = self._waiting[index]
+            slot = self._home(entry) or self._victim(free, now, allow_held=False)
+            if slot is None:
+                if index == preferred:
+                    preferred_blocked_by = "no_eligible_slot"
+                continue
+
+            evictions = self._fits(entry, slot, now, allow_held=False)
+            if evictions is None:
+                if index == preferred:
+                    preferred_blocked_by = "kv_budget"
+                continue
+
+            self.policy_decisions.append({
+                "preferred_request_id": preferred_request_id,
+                "selected_request_id": entry.item.request.request_id,
+                **policy_log,
+                "selection_reason": (preferred_reason  if index == preferred else "fifo_fallback"),
+                "preferred_blocked_by": preferred_blocked_by,
+                "slot_id": slot.index,
+                "planned_eviction_slots": [other.index for other in evictions],
+            })
+
+            return index, slot, evictions
+
+        return None
+
     def _choose(self, free: list[_Slot], now: float) -> tuple[int, _Slot, list[_Slot]] | None:
         for i, entry in enumerate(self._waiting):
             if entry.skips >= self.max_skips:
@@ -205,6 +298,8 @@ class SlotAffinityScheduler:
                 evictions = self._fits(entry, slot, now, allow_held=True)
                 # At the limit, it goes next or nothing does.
                 return None if evictions is None else (i, slot, evictions)
+        if self.ready_priority or self.prefix_priority:
+            return self._choose_preferred(free, now)
         homeless = []
         for i, entry in enumerate(self._waiting):
             home = self._home(entry)
@@ -248,6 +343,17 @@ class SlotAffinityScheduler:
                 break
             index, slot, evictions = choice
             entry = self._waiting.pop(index)
+            
+            if self.ready_priority:
+                task_id = entry.item.request.task_id
+                if task_id not in self._successful_tasks:
+                    self._continuation_burst = 0
+                elif any(waiting.item.request.task_id not in self._successful_tasks for waiting in self._waiting):
+                    self._continuation_burst += 1
+
+            if self.prefix_priority:
+                self._prefix_history.append(_serialize_prompt(entry.item.request))
+
             for older in self._waiting[:index]:
                 older.skips += 1
             self._launch(entry, slot, evictions)
@@ -345,6 +451,8 @@ class SlotAffinityScheduler:
         result = _build_response(item, status, response, token_usage, backend_timings, error)
         result.update(extra or {"slot_id": None, "slot_hit": False, "skips": 0})
         self._pending.pop(item.request.request_id, None)
+        if self.ready_priority and status == "success":
+            self._successful_tasks.add(item.request.task_id)
         if not item.future.done():
             item.future.set_result(result)
 

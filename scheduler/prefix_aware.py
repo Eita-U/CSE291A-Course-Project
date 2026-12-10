@@ -34,6 +34,32 @@ def _common_prefix_chars(a: str, b: str) -> int:
         i += 1
     return i
 
+def choose_prefix_candidate(candidates: list[_Pending | None], history: deque[str], now: float, max_wait_s: float, min_shared_chars: int,) -> tuple[int, str, int]:
+    """Return the selected index, reason, and shared prefix length."""
+    aged = [(i, item.queued_at) for i, item in enumerate(candidates)
+            if item is not None and now - item.queued_at >= max_wait_s]
+    if aged:
+        index, _ = min(aged, key=lambda pair: (pair[1], pair[0]))
+        return index, "aging", 0
+
+    best_index = 0
+    best_score = 0
+
+    for index, item in enumerate(candidates):
+        if item is None:
+            continue
+
+        prompt = _serialize_prompt(item.request)
+        score = max((_common_prefix_chars(prompt, previous)
+                    for previous in history), default=0)
+        
+        if score >= min_shared_chars and score > best_score:
+            best_index = index
+            best_score = score
+
+    reason = "prefix" if best_score > 0 else "fifo_fallback"
+    return best_index, reason, best_score
+
 
 class _PrefixAffinityQueue(asyncio.Queue[_Pending | None]):
     """Custom queue selection while retaining asyncio.Queue join/task_done rules."""
@@ -54,27 +80,13 @@ class _PrefixAffinityQueue(asyncio.Queue[_Pending | None]):
         if not candidates or candidates[0] is None:
             return self._queue.popleft()
 
-        now = time.perf_counter()
-        aged = [(i, item) for i, item in enumerate(candidates)
-                if item is not None and now - item.queued_at >= self.max_wait_s]
-        if aged:
-            # Hard aging bound for next dispatch opportunity, not a latency SLA.
-            chosen = min(aged, key=lambda pair: (pair[1].queued_at, pair[0]))[0]
-            reason = "aging"
-            similarity = 0
-        else:
-            scored = []
-            for i, item in enumerate(candidates):
-                if item is None:
-                    continue
-                prompt = _serialize_prompt(item.request)
-                score = max((_common_prefix_chars(prompt, previous)
-                             for previous in self.history), default=0)
-                if score < self.min_shared_chars:
-                    score = 0
-                scored.append((score, -i, i))
-            similarity, _, chosen = max(scored)
-            reason = "prefix" if similarity > 0 else "fifo_fallback"
+        chosen, reason, similarity = choose_prefix_candidate(
+            candidates=candidates,
+            history=self.history,
+            now=time.perf_counter(),
+            max_wait_s=self.max_wait_s,
+            min_shared_chars=self.min_shared_chars,
+        )
 
         item = self._queue[chosen]
         del self._queue[chosen]
