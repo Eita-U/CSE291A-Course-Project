@@ -321,3 +321,113 @@ def calculate_prefix_metrics(results):
         "total_prompt_ms": sum(t["prompt_ms"] for t in timings),
         "cache_reuse_ratio": (total_cached_tokens / total_prompt_tokens if total_prompt_tokens > 0 else None),
     }
+
+def _percentiles(values):
+    p50, p95, p99 = np.percentile(values, [50, 95, 99], method="linear")
+    return {
+        "count": len(values),
+        "mean": sum(values) / len(values),
+        "p50": float(p50),
+        "p95": float(p95),
+        "p99": float(p99),
+        "max": max(values),
+    }
+
+
+def calculate_decision_overhead(results):
+    """Scheduler decision time in microseconds, if the scheduler recorded it.
+
+    Uses the log of every decision when present (it includes decisions that
+    dispatched nothing); otherwise the per-request time of the decision that
+    dispatched each request.
+    """
+    logs = results.get("logs")
+    every = logs.get("decision_us") if isinstance(logs, dict) else None
+    per_request = [
+        request["decision_us"]
+        for task in results["tasks"].values()
+        for request in task["requests"]
+        if request.get("decision_us") is not None
+    ]
+    if not every and not per_request:
+        return None
+    return {
+        "all_decisions_us": _percentiles(every) if every else None,
+        "dispatching_decisions_us": _percentiles(per_request) if per_request else None,
+    }
+
+
+def _successful_requests(results):
+    return {
+        request["request_id"]: request
+        for task in results["tasks"].values()
+        for request in task["requests"]
+        if request["status"] == "success"
+    }
+
+
+def calculate_output_agreement(results, baseline):
+    """Compare outputs with a baseline run on the same trace (e.g. FIFO).
+
+    A scheduler only decides when and where a request runs, so differences
+    from the baseline come from runtime nondeterminism, not changed prompts.
+    Identical outputs show the policy did not alter or shorten the work.
+    """
+    ours, theirs = _successful_requests(results), _successful_requests(baseline)
+    common = sorted(set(ours) & set(theirs))
+    if not common:
+        return None
+
+    def tokens(request):
+        return (request.get("token_usage") or {}).get("completion_tokens") or 0
+
+    final_pairs = [
+        (task["requests"][-1], baseline["tasks"][task_id]["requests"][-1])
+        for task_id, task in results["tasks"].items()
+        if task["status"] == "success"
+        and baseline["tasks"].get(task_id, {}).get("status") == "success"
+    ]
+    ours_tokens = sum(tokens(ours[i]) for i in common)
+    theirs_tokens = sum(tokens(theirs[i]) for i in common)
+    return {
+        "common_requests": len(common),
+        "identical_responses": sum(ours[i].get("response") == theirs[i].get("response") for i in common),
+        "identical_final_responses": sum(a.get("response") == b.get("response") for a, b in final_pairs),
+        "compared_tasks": len(final_pairs),
+        "completion_tokens": ours_tokens,
+        "baseline_completion_tokens": theirs_tokens,
+        "completion_tokens_difference_pct": (
+            (ours_tokens - theirs_tokens) / theirs_tokens * 100 if theirs_tokens > 0 else None
+        ),
+    }
+
+
+def calculate_task_slowdown(results, baseline):
+    """Whether long tasks are delayed more than short ones, relative to a baseline.
+
+    Each task's duration is divided by its baseline duration. Tasks are split
+    at the median request count; a much larger slowdown for the longer half
+    would mean the policy delays long tasks unfairly.
+    """
+    rows = sorted(
+        (
+            len(task["requests"]),
+            task["timing_metadata"]["task_duration_ms"]
+            / baseline["tasks"][task_id]["timing_metadata"]["task_duration_ms"],
+        )
+        for task_id, task in results["tasks"].items()
+        if task["status"] == "success"
+        and baseline["tasks"].get(task_id, {}).get("status") == "success"
+    )
+    if len(rows) < 2:
+        return None
+    half = len(rows) // 2
+    shorter, longer = rows[:half], rows[half:]
+    return {
+        "compared_tasks": len(rows),
+        "slowdown_median": float(np.median([r for _, r in rows])),
+        "shorter_half_slowdown_median": float(np.median([r for _, r in shorter])),
+        "longer_half_slowdown_median": float(np.median([r for _, r in longer])),
+        "longer_half_min_requests": longer[0][0],
+        "max_slowdown": max(r for _, r in rows),
+    }

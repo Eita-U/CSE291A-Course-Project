@@ -64,8 +64,10 @@ class SlotAffinityScheduler:
     """Single-event-loop, single-use scheduler with the FIFOScheduler interface.
 
     Results add ``slot_id``, ``slot_hit`` (sent to the slot already holding its
-    agent's context), ``skips`` and, with a budget, ``kv_estimate`` to the FIFO
-    response fields. ``stats`` counts erased and overwritten contexts.
+    agent's context), ``skips``, ``decision_us`` (time spent choosing it) and,
+    with a budget, ``kv_estimate`` to the FIFO response fields. ``stats`` counts
+    erased and overwritten contexts; ``decision_us`` lists every dispatch
+    decision's time, including ones that dispatched nothing.
     """
 
     def __init__(
@@ -103,6 +105,9 @@ class SlotAffinityScheduler:
         self._evict = evict
         self._chars_per_token: float | None = None  # learned; None until a response
         self.stats = {"evictions": 0, "overwrites": 0}
+        # Wall time of every dispatch decision, in microseconds. Erase calls run
+        # later in _run, so this is the policy's own cost, not network time.
+        self.decision_us: list[float] = []
         self._slots = [_Slot(i) for i in range(slots)]
         self._waiting: list[_Waiting] = []
         self._pending: dict[str, _Pending] = {}
@@ -326,7 +331,10 @@ class SlotAffinityScheduler:
             free = [s for s in self._slots if not s.busy]
             if not free:
                 break
+            started = _perf()
             choice = self._choose(free, now)
+            decision_us = (_perf() - started) * 1e6
+            self.decision_us.append(decision_us)
             if choice is None:
                 # Nothing can go now. Each held free slot skips the request next
                 # in line once; at the limit it takes a held slot.
@@ -356,9 +364,11 @@ class SlotAffinityScheduler:
 
             for older in self._waiting[:index]:
                 older.skips += 1
-            self._launch(entry, slot, evictions)
+            self._launch(entry, slot, evictions, decision_us)
 
-    def _launch(self, entry: _Waiting, slot: _Slot, evictions: list[_Slot]) -> None:
+    def _launch(
+        self, entry: _Waiting, slot: _Slot, evictions: list[_Slot], decision_us: float = 0.0,
+    ) -> None:
         item = entry.item
         task_id = item.request.task_id
         hit = slot.owner == task_id
@@ -376,7 +386,7 @@ class SlotAffinityScheduler:
         item.worker_id = slot.index + 1
         item.dispatched_at, item.dispatched_utc = _perf(), _utc_now()
         self._running[slot.index] = asyncio.create_task(
-            self._run(entry, slot, hit, [s.index for s in evictions], estimate),
+            self._run(entry, slot, hit, [s.index for s in evictions], estimate, decision_us),
             name=f"slot-{slot.index}",
         )
 
@@ -398,11 +408,15 @@ class SlotAffinityScheduler:
 
     async def _run(
         self, entry: _Waiting, slot: _Slot, hit: bool, evict: list[int], estimate: int,
+        decision_us: float = 0.0,
     ) -> None:
         item = entry.item
         request = item.request.to_dict()
         request["generation_settings"]["id_slot"] = slot.index
-        extra = {"slot_id": slot.index, "slot_hit": hit, "skips": entry.skips}
+        extra = {
+            "slot_id": slot.index, "slot_hit": hit, "skips": entry.skips,
+            "decision_us": decision_us,
+        }
         if self.kv_budget is not None:
             extra["kv_estimate"] = estimate
         status: RequestStatus = "failed"

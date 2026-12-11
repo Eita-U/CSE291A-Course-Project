@@ -77,6 +77,19 @@ class SlotAffinityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["slot_hit"])
         self.assertEqual(result["skips"], 3)
 
+    async def test_records_decision_time(self):
+        backend = SlotBackend()
+        scheduler = await self.make(backend, slots=1, hold_s=10, max_skips=3)
+        result = await self.run_step(scheduler, backend, "A", 1)
+        self.assertGreaterEqual(result["decision_us"], 0)
+        # B waits behind A's hold, so some decisions dispatch nothing; all are logged.
+        b = asyncio.create_task(scheduler.submit(request("B", 1)))
+        await asyncio.sleep(0.01)
+        self.assertGreater(len(scheduler.decision_us), 1)
+        self.assertTrue(all(us >= 0 for us in scheduler.decision_us))
+        await scheduler.shutdown(graceful=False)
+        await b
+
     async def test_hold_expires_when_agent_does_not_return(self):
         backend = SlotBackend()
         scheduler = await self.make(backend, slots=1, hold_s=0.05, max_skips=10)
