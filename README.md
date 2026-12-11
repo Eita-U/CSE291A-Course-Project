@@ -70,35 +70,61 @@ python3 scripts/bundle_memory_analysis.py --run-id microbenchmarks
 Prepare `data/processed/trace_32k.parquet` following [data/README.md](data/README.md).
 
 ```bash
-python -m pip install pandas pyarrow numpy tqdm httpx
-python -m pip install psutil requests
+python -m pip install pandas pyarrow numpy tqdm httpx psutil requests
 ```
 
-In `examples/run_trace.py`, set the session selection, `concurrency`, `pre_gap_scale`, `cache_prompt`, and `run_id`. The checked-in example selects three sessions with seed 42 and replays one at a time through `task_index` 0–2. Steps use the recorded histories. Tool delays use `pre_gap`, and recorded output lengths become generation limits.
+The runner selects 20 sessions with seed 42. Each session uses its
+recorded message histories and delays between steps (`pre_gap`).
+Recorded output lengths set the generation limits, and prompt caching
+is enabled.
 
-Match server `PARALLEL` to FIFO `concurrency`, and set `CTX_SIZE` to `32768 * PARALLEL`. Run the server, the monitor, and the replay in separate terminals from the repository root.
+Run the server, monitor, and replay in separate terminals from the
+repository root. This example uses fixed FIFO with four slots and
+separate per-slot KV caches.
 
 ```bash
-CTX_SIZE=32768 PARALLEL=1 bash inference_setup/start_server.sh
-
-MONITOR_INTERVAL=0.2 MONITOR_OUTPUT=measurement/memory.csv python inference_setup/monitor.py
-
-python -m examples.run_trace
+# Terminal 1: start the server.
+CTX_SIZE=131072 PARALLEL=4 KV_UNIFIED=0 bash inference_setup/start_server.sh
 ```
-
-Stop the monitor with Ctrl-C when the replay finishes. Set the result JSON and CSV paths in `examples/run_trace_calculation.py`, then:
 
 ```bash
-python -m examples.run_trace_calculation
+# Terminal 2: start monitoring once the server is ready.
+run_dir=measurement/results/standalone/fifo-fixed-separate-kv
+mkdir -p "$run_dir"
+MONITOR_INTERVAL=0.2 MONITOR_OUTPUT="$run_dir/memory.csv" python inference_setup/monitor.py
 ```
 
-| File | Location |
+```bash
+# Terminal 3: replay the trace.
+python -m examples.run_trace --scheduler fifo --concurrency 4 \
+  --arrival-interval 0 --run-dir measurement/results/standalone/fifo-fixed-separate-kv
+```
+
+| Argument | Description |
 | --- | --- |
-| `results.json` | Configuration, timing, outcomes, and token counts in `measurement/results/<run_id>/results.json` |
-| `memory.csv` | GPU memory, server RSS, and cache metrics in `measurement/memory.csv` |
-| `metrics.json` | Aggregated performance, memory, prefix reuse, and context growth in `measurement/metrics.json` |
+| `--scheduler` | `fifo`, `ready-step`, `prefix-aware`, `slot-affinity`, `slot-affinity-ready`, or `slot-affinity-prefix`. |
+| `--concurrency` | Maximum number of requests the replay scheduler can have in flight. Match it to the server's configured slot count for these experiments. |
+| `--arrival-interval` | Delay in seconds between session arrivals. The default, `0`, submits all sessions at the start. |
+| `--kv-budget` | Positive KV token budget required by the three `slot-affinity` modes. Use a shared KV pool with slot erasure enabled, as described below. |
+| `--run-dir` | Output directory for the run. Use the same directory for the monitor CSV and choose a fresh directory for each run. |
 
-Copy the CSV and `metrics.json` next to that run's `results.json` before the next run overwrites the shared output files.
+To use Adaptive Concurrency, start the Adaptive server as described below
+and select `fifo`, `ready-step`, or `prefix-aware`.
+
+When replay finishes, stop the monitor with Ctrl-C and run this command
+in the monitoring terminal.
+
+```bash
+python -m examples.run_trace_calculation "$run_dir"
+```
+
+| File | Contents |
+| --- | --- |
+| `results.json` | Run configuration, task and request results, and scheduler logs when available. |
+| `memory.csv` | Timestamped GPU memory, server RSS, and available server metrics. |
+| `metrics.json` | Aggregated performance, memory, cache reuse, and per-step context-growth metrics. |
+
+All three files are stored in the run directory.
 
 ## Adaptive concurrency
 
