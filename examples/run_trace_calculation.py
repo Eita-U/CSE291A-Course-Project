@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import argparse
 
-from measurement.calculate_metrics import load_data, filter_memory_by_time, calculate_failures, calculate_peak_memory, calculate_queueing_time, calculate_task_completion_time, calculate_throughput, calculate_output_length_difference, calculate_prefix_metrics, calculate_context_growth, calculate_prompt_cache_ram, calculate_concurrency_change
+from measurement.calculate_metrics import load_data, filter_memory_by_time, calculate_failures, calculate_peak_memory, calculate_queueing_time, calculate_task_completion_time, calculate_throughput, calculate_output_length_difference, calculate_prefix_metrics, calculate_context_growth, calculate_prompt_cache_ram, calculate_concurrency_change, calculate_dispatch_reordering, calculate_generation_metrics, calculate_slot_affinity_metrics
 
 def main():
     parser = argparse.ArgumentParser()
@@ -22,6 +22,9 @@ def main():
         "prefix_metrics": calculate_prefix_metrics(results),
         "concurrency_change": calculate_concurrency_change(filtered_memory),
         "prompt_cache_ram": calculate_prompt_cache_ram(memory),
+        "dispatch_reordering": calculate_dispatch_reordering(results),
+        "generation": calculate_generation_metrics(results),
+        "slot_affinity": calculate_slot_affinity_metrics(results),
         "context_growth": calculate_context_growth(results, filtered_memory),
     }
     output = run_dir / "metrics.json"

@@ -26,22 +26,103 @@ def filter_memory_by_time(results, memory):
         if start <= datetime.fromisoformat(row["utc_time"]) <= finish
     ]
 
+def calculate_slot_affinity_metrics(results):
+    logs = results.get("logs")
+    if not isinstance(logs, dict) or "evictions" not in logs:
+        return None
+
+    decisions = logs.get("policy_decisions")
+    return {
+        "planned_slot_evictions": logs["evictions"],
+        "slot_overwrites": logs.get("overwrites"),
+        "kv_budget_fallback_dispatches": (sum(decision.get("preferred_blocked_by") == "kv_budget" for decision in decisions) if isinstance(decisions, list) else None),
+    }
+
+def calculate_generation_metrics(results):
+    total_tokens = 0
+    measured_requests = 0
+    decode_tokens = 0
+    decode_ms = 0.0
+
+    for task in results["tasks"].values():
+        for request in task["requests"]:
+            if request["status"] != "success":
+                continue
+
+            usage = request.get("token_usage") or {}
+            completion_tokens = usage.get("completion_tokens")
+            if completion_tokens is not None:
+                total_tokens += completion_tokens
+                measured_requests += 1
+
+            timings = request.get("backend_timings") or {}
+            predicted_tokens = timings.get("predicted_n")
+            predicted_ms = timings.get("predicted_ms")
+
+            decode_tokens += predicted_tokens
+            decode_ms += predicted_ms
+
+    return {
+        "measured_requests": measured_requests,
+        "total_generated_tokens": total_tokens if measured_requests else None,
+        "decode_tokens_per_s": (
+            decode_tokens / (decode_ms / 1000) if decode_ms > 0 else None
+        ),
+    }
+
+def calculate_dispatch_reordering(results):
+    logs = results.get("logs")
+    if not isinstance(logs, list):
+        return None
+    reordered = []
+    for entry in logs:
+        if entry.get("event") == "dispatch":
+            selected = entry.get("request_id")
+            head = entry.get("fifo_head_request_id")
+            if selected is not None and head is not None:
+                reordered.append(selected != head)
+                
+        elif "selected_queued_index" in entry:
+            reordered.append(entry["selected_queued_index"] > 0)
+
+    if not reordered:
+        return None
+
+    return {
+        "recorded_dispatches": len(reordered),
+        "reordered_dispatches": sum(reordered),
+        "reordered_ratio": sum(reordered) / len(reordered),
+    }
+
 def calculate_concurrency_change(memory):
     parallel_max = 0
     parallel_count = defaultdict(int)
+    previous = None
+    increases = 0
+    decreases = 0
+
     for row in memory:
         parallel = row.get("parallel_live")
-        if parallel not in (None, ""):
-            parallel = int(parallel)
-            if parallel > parallel_max:
-                parallel_max = parallel
-            parallel_count[parallel] += 1
+        if parallel in (None, ""):
+            previous = None
+            continue
+
+        parallel = int(parallel)
+        if parallel > parallel_max:
+            parallel_max = parallel
+        parallel_count[parallel] += 1
+        if previous is not None:
+            increases += int(parallel > previous)
+            decreases += int(parallel < previous)
+        previous = parallel
 
     total = sum(parallel_count.values())
     parallel_ratio = {parallel: count / total for parallel, count in parallel_count.items()}
     return {
         "parallel_max": parallel_max if total else None,
-        "parallel_ratio": parallel_ratio
+        "parallel_ratio": parallel_ratio,
+        "observed_increases": increases if total else None,
+        "observed_decreases": decreases if total else None
     }
 
 def calculate_prompt_cache_ram(memory):
@@ -229,9 +310,14 @@ def calculate_peak_memory(memory):
 def calculate_prefix_metrics(results):
     timings = [request["backend_timings"] for task in results["tasks"].values() for request in task["requests"] if request.get("backend_timings", {}) != {}]
 
+    total_cached_tokens = sum(t["cache_n"] for t in timings)
+    total_processed_tokens = sum(t["prompt_n"] for t in timings)
+    total_prompt_tokens = total_cached_tokens + total_processed_tokens
+
     return {
         "measured_request_count": len(timings),
-        "total_cached_tokens": sum(t["cache_n"] for t in timings),
-        "total_processed_tokens": sum(t["prompt_n"] for t in timings),
+        "total_cached_tokens": total_cached_tokens,
+        "total_processed_tokens": total_processed_tokens,
         "total_prompt_ms": sum(t["prompt_ms"] for t in timings),
+        "cache_reuse_ratio": (total_cached_tokens / total_prompt_tokens if total_prompt_tokens > 0 else None),
     }
