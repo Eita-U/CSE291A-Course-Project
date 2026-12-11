@@ -1,10 +1,15 @@
+import importlib.util
 import unittest
 
-from measurement.calculate_metrics import (
-    calculate_decision_overhead,
-    calculate_output_agreement,
-    calculate_task_slowdown,
-)
+# calculate_metrics needs numpy, which the scheduler CI does not install.
+HAS_NUMPY = importlib.util.find_spec("numpy") is not None
+if HAS_NUMPY:
+    from measurement.calculate_metrics import (
+        calculate_decision_overhead,
+        calculate_output_agreement,
+        calculate_task_slowdown,
+    )
+needs_numpy = unittest.skipUnless(HAS_NUMPY, "requires numpy")
 
 
 def run(tasks, logs=None):
@@ -30,6 +35,7 @@ def run(tasks, logs=None):
     }
 
 
+@needs_numpy
 class DecisionOverheadTests(unittest.TestCase):
     def test_none_when_not_recorded(self):
         self.assertIsNone(calculate_decision_overhead(run({"a": (1, [("x", 1, None)])})))
@@ -45,6 +51,7 @@ class DecisionOverheadTests(unittest.TestCase):
         self.assertEqual(overhead["dispatching_decisions_us"]["p50"], 20.0)
 
 
+@needs_numpy
 class OutputAgreementTests(unittest.TestCase):
     def test_counts_identical_outputs_and_token_difference(self):
         baseline = run({"a": (1, [("x", 10, None), ("done", 10, None)]),
@@ -65,6 +72,7 @@ class OutputAgreementTests(unittest.TestCase):
         self.assertIsNone(calculate_output_agreement(ours, baseline))
 
 
+@needs_numpy
 class TaskSlowdownTests(unittest.TestCase):
     def test_compares_shorter_and_longer_halves(self):
         one, three = [("r", 1, None)], [("r", 1, None)] * 3
