@@ -133,6 +133,7 @@ async def main():
                 ) as affinity:
                     results = await replay_trace(affinity, random_tasks, cache_prompt, pre_gap_scale,arrival_interval=arrival_interval,)
                 logs = dict(affinity.stats)
+                logs["decision_us"] = affinity.decision_us
                 if args.scheduler == "slot-affinity-ready" or args.scheduler == "slot-affinity-prefix":
                     logs["policy_decisions"] = affinity.policy_decisions
 
