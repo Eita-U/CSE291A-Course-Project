@@ -105,18 +105,18 @@ Open the tunnel from your machine. The GPU account is `ubuntu`; use your own key
 ssh -f -N -L 18081:127.0.0.1:8080 -i /path/to/private_key ubuntu@<gpu-host>
 ```
 
-On the GPU host, from `/home/ubuntu/CSE291A-Course-Project`. The model is `models/qwen3-1.7b/Qwen3-1.7B-Q8_0.gguf`. The adaptive log should show `kv_unified = 'true'`, `n_ctx_slot = 8192`, and `starting at 1`.
+On the GPU host, from the project root. The model is `models/qwen3-1.7b/Qwen3-1.7B-Q8_0.gguf`. Build each server with its own installer. `inference_setup/install_everything.sh` checks out llama.cpp at `d854d98` in `llama.cpp/` and applies `llama-kv-metrics.patch`. `inference_setup/install_adaptive_server.sh` checks out the same commit in `llama.cpp-adaptive/` and applies `fit-gated-llama-server.patch`. Neither installer patches the other tree. The adaptive log should show `kv_unified = 'true'`, `n_ctx_slot = 8192`, and `starting at 1`.
 
 ```bash
-cd /home/ubuntu/CSE291A-Course-Project
+bash inference_setup/install_everything.sh
+bash inference_setup/install_adaptive_server.sh
 
 # Fixed baseline
-LLAMA_SERVER_BIN=/home/ubuntu/CSE291A-Course-Project/llama.cpp/build/bin/llama-server \
-  PORT=8080 CTX_SIZE=8192 PARALLEL=4 GPU_LAYERS=99 KV_UNIFIED=1 \
+PORT=8080 CTX_SIZE=8192 PARALLEL=4 GPU_LAYERS=99 KV_UNIFIED=1 \
   bash inference_setup/start_server.sh
 
 # Adaptive policy
-LLAMA_SERVER_BIN=/mnt/pa3/llama.cpp-adaptive/build/bin/llama-server \
+LLAMA_SERVER_BIN=llama.cpp-adaptive/build/bin/llama-server \
   PORT=8080 CTX_SIZE=8192 PARALLEL=4 GPU_LAYERS=99 KV_UNIFIED=1 \
   bash inference_setup/start_server.sh
 ```

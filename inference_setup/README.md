@@ -10,17 +10,20 @@ The two shell scripts live in `inference_setup/` and automatically treat its **p
 project_root/
 ├── inference_setup/
 │   ├── install_everything.sh
+│   ├── install_adaptive_server.sh
 │   ├── start_server.sh
 │   ├── smoke_test.py
 │   ├── monitor.py
 │   ├── llama-kv-metrics.patch  # applied to llama.cpp by install_everything.sh
+│   ├── fit-gated-llama-server.patch  # applied to llama.cpp-adaptive by install_adaptive_server.sh
 │   ├── kv_cache_metrics.md
 │   ├── kv_cache_notes.md
 │   ├── inference_api.md
 │   ├── requirements.txt
 │   └── .venv/                  # created by install_everything.sh
-├── llama.cpp/                  # created by install_everything.sh
-├── models/qwen3-1.7b/          # created by install_everything.sh
+├── llama.cpp/                  # baseline server, created by install_everything.sh
+├── llama.cpp-adaptive/         # fit-gated server, created by install_adaptive_server.sh
+├── models/qwen3-1.7b/          # created by either install script
 └── logs/                       # created by start_server.sh
 ```
 
@@ -69,9 +72,31 @@ LLAMA_CPP_COMMIT=<SHA> bash inference_setup/install_everything.sh
 
 The script records the checked-out SHA at `llama_cpp_commit.txt` in the project root. To pin the model precisely, set a Hugging Face `revision` in the script.
 
+## Fit-gated adaptive server
+
+The adaptive server is a second llama.cpp checkout. `install_adaptive_server.sh` clones it to `llama.cpp-adaptive/`, checks out the same commit `d854d98`, and applies `fit-gated-llama-server.patch` with `git apply -p0`. That patch edits `tools/server/server-context.cpp`, `server-queue.h`, and `server-queue.cpp`. The script does not apply `llama-kv-metrics.patch` there, and it does not check out, patch, or build `llama.cpp/`.
+
+From the project root:
+
+```bash
+bash inference_setup/install_adaptive_server.sh
+```
+
+Rerunning the script restores those three files from the pinned commit and applies the patch again. The baseline install does not do that, and this script does not reset the baseline tree. Either script can be run on its own. Both can be installed on the same machine. They share the model file and the Python virtual environment, and they write separate `build/` directories.
+
+The adaptive binary is `llama.cpp-adaptive/build/bin/llama-server`. Start it with the baseline launcher by selecting that binary. The launcher's default binary remains the baseline server.
+
+```bash
+LLAMA_SERVER_BIN=llama.cpp-adaptive/build/bin/llama-server \
+  PORT=8080 CTX_SIZE=8192 PARALLEL=4 GPU_LAYERS=99 KV_UNIFIED=1 \
+  bash inference_setup/start_server.sh
+```
+
+`--parallel` is the slot ceiling. The process starts accepting work on one slot. The log should show `kv_unified = 'true'`, `n_ctx_slot = 8192`, and `starting at 1`.
+
 ## Start and test
 
-From the **project root**, start the server and leave it running:
+From the **project root**, start the baseline server and leave it running:
 
 ```bash
 bash inference_setup/start_server.sh

@@ -1,6 +1,7 @@
 # Diff of the adaptive llama-server against llama.cpp commit d854d98bae598388ecea1ed84396587e5edc326d.
 # Files: tools/server/server-context.cpp, server-queue.h, server-queue.cpp.
-# Apply from the llama.cpp root with: patch -p0 < inference_setup/fit-gated-llama-server.patch
+# inference_setup/install_adaptive_server.sh applies this with git apply -p0
+# in llama.cpp-adaptive/. It does not modify llama.cpp/.
 --- tools/server/server-context.cpp	2026-11-04 05:24:29.116104293 +0000
 +++ tools/server/server-context.cpp	2026-12-09 08:04:33.079306694 +0000
 @@ -1,4 +1,45 @@

@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 .pytest_cache/
 llama.cpp
+llama.cpp-adaptive
 models
 results/
 .idea/

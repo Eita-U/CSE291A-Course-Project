@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Add idle scale-down and controller timing to the adaptive llama-server.
+"""Add idle scale-down and controller timing to an already fit-gated tree.
 
 The latency decrease is unchanged. This patch also lets the server keep
 calling the controller while every slot is idle and the live count is above
 one, and it decreases after two seconds of that idle state.
 
-Run on the GPU host. It edits the adaptive tree only.
+This is not the setup path. inference_setup/install_adaptive_server.sh
+applies inference_setup/fit-gated-llama-server.patch, which already contains
+these edits, to llama.cpp-adaptive/. Do not point this script at llama.cpp/.
 """
 
 from pathlib import Path

@@ -217,8 +217,8 @@ def _print_server_eval_banner(max_limit: int, adaptive: bool) -> None:
     if adaptive:
         which = (
             "Adaptive binary, and parallel_live must be 1. Restart before every workload.\n"
-            "  LLAMA_SERVER_BIN=/mnt/pa3/llama.cpp-adaptive/build/bin/llama-server \\\n"
-            f"    PORT=8080 CTX_SIZE={LIVE_CTX_SIZE} PARALLEL={LIVE_PARALLEL} GPU_LAYERS=99 \\\n"
+            "  LLAMA_SERVER_BIN=llama.cpp-adaptive/build/bin/llama-server \\\n"
+            f"    PORT=8080 CTX_SIZE={LIVE_CTX_SIZE} PARALLEL={LIVE_PARALLEL} GPU_LAYERS=99 KV_UNIFIED=1 \\\n"
             "    bash inference_setup/start_server.sh"
         )
     else:
@@ -241,8 +241,8 @@ def _print_server_burst_banner() -> None:
         "This run needs a freshly started adaptive server, with parallel_live at 1.\n"
         "The client releases 4 requests. Arrivals are 32 tokens at 6/s, which one slot cannot finish.\n"
         "Restart first if a previous run left the gauge above 1:\n"
-        "  LLAMA_SERVER_BIN=/mnt/pa3/llama.cpp-adaptive/build/bin/llama-server \\\n"
-        f"    PORT=8080 CTX_SIZE={LIVE_CTX_SIZE} PARALLEL={LIVE_PARALLEL} GPU_LAYERS=99 \\\n"
+        "  LLAMA_SERVER_BIN=llama.cpp-adaptive/build/bin/llama-server \\\n"
+        f"    PORT=8080 CTX_SIZE={LIVE_CTX_SIZE} PARALLEL={LIVE_PARALLEL} GPU_LAYERS=99 KV_UNIFIED=1 \\\n"
         "    bash inference_setup/start_server.sh\n"
         "Do not pass --quick.",
         file=sys.stderr,
@@ -256,8 +256,8 @@ def _print_server_caps_banner() -> None:
         "  short arrivals at client cap 1, 256-token arrivals at caps 1, 2, and 4,\n"
         "  then the same short arrivals at client cap 4.\n"
         "Restart first if a previous run left the gauge above 1:\n"
-        "  LLAMA_SERVER_BIN=/mnt/pa3/llama.cpp-adaptive/build/bin/llama-server \\\n"
-        f"    PORT=8080 CTX_SIZE={LIVE_CTX_SIZE} PARALLEL={LIVE_PARALLEL} GPU_LAYERS=99 \\\n"
+        "  LLAMA_SERVER_BIN=llama.cpp-adaptive/build/bin/llama-server \\\n"
+        f"    PORT=8080 CTX_SIZE={LIVE_CTX_SIZE} PARALLEL={LIVE_PARALLEL} GPU_LAYERS=99 KV_UNIFIED=1 \\\n"
         "    bash inference_setup/start_server.sh\n"
         "Do not pass --quick.",
         file=sys.stderr,
@@ -271,8 +271,8 @@ def _print_server_parallel_banner(max_limit: int) -> None:
         "then 256-token arrivals at 1.2/s, then the short prompts again after that queue drains.\n"
         "Do not pass --quick. The short trace can end before the slot count finishes climbing.\n"
         "Stop any llama-server first, then start the adaptive binary, not the original one:\n"
-        "  LLAMA_SERVER_BIN=/mnt/pa3/llama.cpp-adaptive/build/bin/llama-server \\\n"
-        f"    PORT=8080 CTX_SIZE={LIVE_CTX_SIZE} PARALLEL={max_limit} GPU_LAYERS=99 \\\n"
+        "  LLAMA_SERVER_BIN=llama.cpp-adaptive/build/bin/llama-server \\\n"
+        f"    PORT=8080 CTX_SIZE={LIVE_CTX_SIZE} PARALLEL={max_limit} GPU_LAYERS=99 KV_UNIFIED=1 \\\n"
         "    bash inference_setup/start_server.sh\n"
         f"PARALLEL={max_limit} is the ceiling. The process starts accepting work on 1 slot.\n"
         "Start the monitor on the GPU host before the client:\n"
